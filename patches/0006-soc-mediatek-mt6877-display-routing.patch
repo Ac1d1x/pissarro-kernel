@@ -1,0 +1,210 @@
+Subject: [PATCH] soc: mediatek: MT6877 display routing and mutex bits
+
+The board uses the MT8192-compatible display bindings, but the routing
+registers and mutex module bits are the MT6877 ones. Update the shared
+MT8192 tables in place, and keep the register dump added while finding
+the correct routing values.
+
+NOTE: the in-place MT8192 redefinition is a bring-up shortcut. For
+upstream this needs a proper mt6877 data table and compatible.
+
+diff --git a/drivers/soc/mediatek/mtk-mmsys.c b/drivers/soc/mediatek/mtk-mmsys.c
+--- a/drivers/soc/mediatek/mtk-mmsys.c
++++ b/drivers/soc/mediatek/mtk-mmsys.c
+@@ -180,6 +180,21 @@
+ 	tmp = readl_relaxed(mmsys->regs + offset);
+ 	tmp = (tmp & ~mask) | (val & mask);
+ 	writel_relaxed(tmp, mmsys->regs + offset);
++
++	switch (offset) {
++	case 0xf10:
++	case 0xf14:
++	case 0xf18:
++	case 0xf20:
++	case 0xf28:
++	case 0xf30:
++	case 0xf0c:
++	case 0xf38:
++		pr_info("mtk-mmsys: route +%03x mask=%08x val=%08x -> %08x\n",
++			offset, mask, val,
++			readl_relaxed(mmsys->regs + offset));
++		break;
++	}
+ }
+ 
+ void mtk_mmsys_ddp_connect(struct device *dev,
+diff --git a/drivers/soc/mediatek/mt8192-mmsys.h b/drivers/soc/mediatek/mt8192-mmsys.h
+--- a/drivers/soc/mediatek/mt8192-mmsys.h
++++ b/drivers/soc/mediatek/mt8192-mmsys.h
+@@ -3,64 +3,72 @@
+ #ifndef __SOC_MEDIATEK_MT8192_MMSYS_H
+ #define __SOC_MEDIATEK_MT8192_MMSYS_H
+ 
+-#define MT8192_MMSYS_OVL_MOUT_EN		0xf04
+-#define MT8192_DISP_OVL1_2L_MOUT_EN		0xf08
+-#define MT8192_DISP_OVL0_2L_MOUT_EN		0xf18
+-#define MT8192_DISP_OVL0_MOUT_EN		0xf1c
+-#define MT8192_DISP_RDMA0_SEL_IN		0xf2c
+-#define MT8192_DISP_RDMA0_SOUT_SEL		0xf30
+-#define MT8192_DISP_CCORR0_SOUT_SEL		0xf34
+-#define MT8192_DISP_AAL0_SEL_IN			0xf38
+-#define MT8192_DISP_DITHER0_MOUT_EN		0xf3c
+-#define MT8192_DISP_DSI0_SEL_IN			0xf40
+-#define MT8192_DISP_OVL2_2L_MOUT_EN		0xf4c
++/*
++ * The pissarro DT uses the MT8192-compatible display bindings, but the
++ * routing registers below are the MT6877 ones (same layout as MT6853).
++ */
+ 
+-#define MT8192_DISP_OVL0_GO_BLEND			BIT(0)
+-#define MT8192_DITHER0_MOUT_IN_DSI0			BIT(0)
+-#define MT8192_OVL0_MOUT_EN_DISP_RDMA0			BIT(0)
+-#define MT8192_OVL2_2L_MOUT_EN_RDMA4			BIT(0)
+-#define MT8192_DISP_OVL0_GO_BG				BIT(1)
+-#define MT8192_DISP_OVL0_2L_GO_BLEND			BIT(2)
+-#define MT8192_DISP_OVL0_2L_GO_BG			BIT(3)
+-#define MT8192_OVL1_2L_MOUT_EN_RDMA1			BIT(4)
+-#define MT8192_OVL0_MOUT_EN_OVL0_2L			BIT(4)
+-#define MT8192_RDMA0_SEL_IN_OVL0_2L			0x3
+-#define MT8192_RDMA0_SOUT_COLOR0			0x1
+-#define MT8192_CCORR0_SOUT_AAL0				0x1
+-#define MT8192_AAL0_SEL_IN_CCORR0			0x1
+-#define MT8192_DSI0_SEL_IN_DITHER0			0x1
++#define MT6877_MMSYS_OVL_MOUT_EN		0xf04
++#define MT6877_DISP_OVL0_2L_MOUT_EN		0xf14
++#define MT6877_DISP_OVL0_MOUT_EN		0xf18
++#define MT6877_DISP_RDMA0_SOUT_SEL		0xf0c
++#define MT6877_DISP_RDMA0_SEL_IN		0xf28
++#define MT6877_DISP_SPR0_MOUT_EN		0xf10
++#define MT6877_DISP_DITHER0_MOUT_EN		0xf20
++#define MT6877_DISP_DSI0_SEL_IN			0xf30
++#define MT6877_DISP_WDMA0_SEL_IN		0xf34
++#define MT6877_DISP_AAL0_SEL_IN			0xf38
++
++#define MT6877_OVL0_2L_MOUT_TO_RDMA0		BIT(0)
++#define MT6877_OVL0_MOUT_TO_RDMA0		BIT(0)
++#define MT6877_RDMA0_SEL_IN_OVL0			0x0
++#define MT6877_RDMA0_SEL_IN_OVL0_2L			0x2
++#define MT6877_RDMA0_SEL_IN_MASK			0x3
++#define MT6877_RDMA0_SOUT_COLOR0			0x1
++#define MT6877_DITHER0_MOUT_TO_BYPASS_SPR0		BIT(0)
++#define MT6877_SPR0_MOUT_TO_DSC0			BIT(2)
++#define MT6877_DSI0_SEL_IN_SPR0				0x1
++#define MT6877_DSI0_SEL_IN_DSC0				0x2
++#define MT6877_AAL0_SEL_IN_CCORR0			0x1
+ 
+ static const struct mtk_mmsys_routes mmsys_mt8192_routing_table[] = {
+ 	MMSYS_ROUTE(OVL_2L0, RDMA0,
+-		    MT8192_DISP_OVL0_2L_MOUT_EN, MT8192_OVL0_MOUT_EN_DISP_RDMA0,
+-		    MT8192_OVL0_MOUT_EN_DISP_RDMA0),
+-	MMSYS_ROUTE(OVL_2L2, RDMA4,
+-		    MT8192_DISP_OVL2_2L_MOUT_EN, MT8192_OVL2_2L_MOUT_EN_RDMA4,
+-		    MT8192_OVL2_2L_MOUT_EN_RDMA4),
+-	MMSYS_ROUTE(DITHER0, DSI0,
+-		    MT8192_DISP_DITHER0_MOUT_EN, MT8192_DITHER0_MOUT_IN_DSI0,
+-		    MT8192_DITHER0_MOUT_IN_DSI0),
++		    MT6877_DISP_OVL0_2L_MOUT_EN,
++		    MT6877_OVL0_2L_MOUT_TO_RDMA0,
++		    MT6877_OVL0_2L_MOUT_TO_RDMA0),
+ 	MMSYS_ROUTE(OVL_2L0, RDMA0,
+-		    MT8192_DISP_RDMA0_SEL_IN, MT8192_RDMA0_SEL_IN_OVL0_2L,
+-		    MT8192_RDMA0_SEL_IN_OVL0_2L),
++		    MT6877_DISP_RDMA0_SEL_IN,
++		    MT6877_RDMA0_SEL_IN_OVL0_2L,
++		    MT6877_RDMA0_SEL_IN_OVL0_2L),
++	MMSYS_ROUTE(OVL0, RDMA0,
++		    MT6877_DISP_OVL0_MOUT_EN,
++		    MT6877_OVL0_MOUT_TO_RDMA0,
++		    MT6877_OVL0_MOUT_TO_RDMA0),
++	MMSYS_ROUTE(OVL0, RDMA0,
++		    MT6877_DISP_RDMA0_SEL_IN,
++		    MT6877_RDMA0_SEL_IN_MASK,
++		    MT6877_RDMA0_SEL_IN_OVL0),
++	MMSYS_ROUTE(RDMA0, COLOR0,
++		    MT6877_DISP_RDMA0_SOUT_SEL,
++		    MT6877_RDMA0_SOUT_COLOR0,
++		    MT6877_RDMA0_SOUT_COLOR0),
+ 	MMSYS_ROUTE(CCORR, AAL0,
+-		    MT8192_DISP_AAL0_SEL_IN, MT8192_AAL0_SEL_IN_CCORR0,
+-		    MT8192_AAL0_SEL_IN_CCORR0),
+-	MMSYS_ROUTE(DITHER0, DSI0,
+-		    MT8192_DISP_DSI0_SEL_IN, MT8192_DSI0_SEL_IN_DITHER0,
+-		    MT8192_DSI0_SEL_IN_DITHER0),
+-	MMSYS_ROUTE(RDMA0, COLOR0,
+-		    MT8192_DISP_RDMA0_SOUT_SEL, MT8192_RDMA0_SOUT_COLOR0,
+-		    MT8192_RDMA0_SOUT_COLOR0),
+-	MMSYS_ROUTE(CCORR, AAL0,
+-		    MT8192_DISP_CCORR0_SOUT_SEL, MT8192_CCORR0_SOUT_AAL0,
+-		    MT8192_CCORR0_SOUT_AAL0),
+-	MMSYS_ROUTE(OVL0, OVL_2L0,
+-		    MT8192_MMSYS_OVL_MOUT_EN, MT8192_DISP_OVL0_GO_BG,
+-		    MT8192_DISP_OVL0_GO_BG),
+-	MMSYS_ROUTE(OVL_2L0, RDMA0,
+-		    MT8192_MMSYS_OVL_MOUT_EN, MT8192_DISP_OVL0_2L_GO_BLEND,
+-		    MT8192_DISP_OVL0_2L_GO_BLEND),
++		    MT6877_DISP_AAL0_SEL_IN,
++		    MT6877_AAL0_SEL_IN_CCORR0,
++		    MT6877_AAL0_SEL_IN_CCORR0),
++	/* DITHER0 -> bypass SPR0 -> DSC0 */
++	MMSYS_ROUTE(DITHER0, DSC0,
++		    MT6877_DISP_DITHER0_MOUT_EN,
++		    MT6877_DITHER0_MOUT_TO_BYPASS_SPR0,
++		    MT6877_DITHER0_MOUT_TO_BYPASS_SPR0),
++	MMSYS_ROUTE(DITHER0, DSC0,
++		    MT6877_DISP_SPR0_MOUT_EN,
++		    MT6877_SPR0_MOUT_TO_DSC0,
++		    MT6877_SPR0_MOUT_TO_DSC0),
++	MMSYS_ROUTE(DSC0, DSI0,
++		    MT6877_DISP_DSI0_SEL_IN,
++		    MT6877_DSI0_SEL_IN_DSC0,
++		    MT6877_DSI0_SEL_IN_DSC0),
+ };
+ 
+ #endif /* __SOC_MEDIATEK_MT8192_MMSYS_H */
+diff --git a/drivers/soc/mediatek/mtk-mutex.c b/drivers/soc/mediatek/mtk-mutex.c
+--- a/drivers/soc/mediatek/mtk-mutex.c
++++ b/drivers/soc/mediatek/mtk-mutex.c
+@@ -79,16 +79,25 @@
+ #define MT8167_MUTEX_MOD_DISP_DITHER		15
+ #define MT8167_MUTEX_MOD_DISP_UFOE		16
+ 
++/*
++ * MT6877 mutex module bits.  The display pipeline is using the
++ * MT8192-compatible mainline bindings, so keep the MT8192 table name but
++ * use the MT6877 bit positions.
++ */
+ #define MT8192_MUTEX_MOD_DISP_OVL0		0
+ #define MT8192_MUTEX_MOD_DISP_OVL0_2L		1
+ #define MT8192_MUTEX_MOD_DISP_RDMA0		2
++#define MT8192_MUTEX_MOD_DISP_RSZ0		3
+ #define MT8192_MUTEX_MOD_DISP_COLOR0		4
+ #define MT8192_MUTEX_MOD_DISP_CCORR0		5
+-#define MT8192_MUTEX_MOD_DISP_AAL0		6
+-#define MT8192_MUTEX_MOD_DISP_GAMMA0		7
+-#define MT8192_MUTEX_MOD_DISP_POSTMASK0		8
+-#define MT8192_MUTEX_MOD_DISP_DITHER0		9
+-#define MT8192_MUTEX_MOD_DISP_OVL2_2L		16
++#define MT8192_MUTEX_MOD_DISP_CCORR1		6
++#define MT8192_MUTEX_MOD_DISP_AAL0		7
++#define MT8192_MUTEX_MOD_DISP_GAMMA0		8
++#define MT8192_MUTEX_MOD_DISP_POSTMASK0		9
++#define MT8192_MUTEX_MOD_DISP_DITHER0		10
++#define MT8192_MUTEX_MOD_DISP_DSC_WRAP0_CORE0	13
++#define MT8192_MUTEX_MOD_DISP_DSI0		14
++#define MT8192_MUTEX_MOD_DISP_OVL2_2L		17
+ #define MT8192_MUTEX_MOD_DISP_RDMA4		17
+ 
+ #define MT8183_MUTEX_MOD_DISP_RDMA0		0
+@@ -556,9 +565,11 @@
+ 
+ static const u8 mt8192_mutex_mod[DDP_COMPONENT_ID_MAX] = {
+ 	[DDP_COMPONENT_AAL0] = MT8192_MUTEX_MOD_DISP_AAL0,
+-	[DDP_COMPONENT_CCORR] = MT8192_MUTEX_MOD_DISP_CCORR0,
++	[DDP_COMPONENT_CCORR] = MT8192_MUTEX_MOD_DISP_CCORR1,
+ 	[DDP_COMPONENT_COLOR0] = MT8192_MUTEX_MOD_DISP_COLOR0,
+ 	[DDP_COMPONENT_DITHER0] = MT8192_MUTEX_MOD_DISP_DITHER0,
++	[DDP_COMPONENT_DSC0] = MT8192_MUTEX_MOD_DISP_DSC_WRAP0_CORE0,
++	[DDP_COMPONENT_DSI0] = MT8192_MUTEX_MOD_DISP_DSI0,
+ 	[DDP_COMPONENT_GAMMA] = MT8192_MUTEX_MOD_DISP_GAMMA0,
+ 	[DDP_COMPONENT_POSTMASK0] = MT8192_MUTEX_MOD_DISP_POSTMASK0,
+ 	[DDP_COMPONENT_OVL0] = MT8192_MUTEX_MOD_DISP_OVL0,

@@ -1,0 +1,90 @@
+Subject: [PATCH] drm/panfrost: add Mali-G68 (MT6877) support
+
+Add the G68 feature/issue masks, the normalized product ID 0x9004, and
+an MT6877 compatible with four power domains and a single supply.
+This is the cleanest hardware-enabling patch in the series.
+
+diff --git a/drivers/gpu/drm/panfrost/panfrost_features.h b/drivers/gpu/drm/panfrost/panfrost_features.h
+--- a/drivers/gpu/drm/panfrost/panfrost_features.h
++++ b/drivers/gpu/drm/panfrost/panfrost_features.h
+@@ -121,6 +121,8 @@
+ 	BIT_ULL(HW_FEATURE_IDVS_GROUP_SIZE) | \
+ 	BIT_ULL(HW_FEATURE_CLEAN_ONLY_SAFE))
+ 
++#define hw_features_g68 hw_features_g57
++
+ static inline bool panfrost_has_hw_feature(struct panfrost_device *pfdev,
+ 					   enum panfrost_hw_feature feat)
+ {
+diff --git a/drivers/gpu/drm/panfrost/panfrost_issues.h b/drivers/gpu/drm/panfrost/panfrost_issues.h
+--- a/drivers/gpu/drm/panfrost/panfrost_issues.h
++++ b/drivers/gpu/drm/panfrost/panfrost_issues.h
+@@ -265,6 +265,14 @@
+ #define hw_issues_g57_r0p0 (\
+ 	BIT_ULL(HW_ISSUE_TTRX_3485))
+ 
++#define hw_issues_g68 (\
++	BIT_ULL(HW_ISSUE_TTRX_2968_TTRX_3162))
++
++#define hw_issues_g68_r1p0 (\
++	BIT_ULL(HW_ISSUE_TTRX_3485))
++
++#define hw_issues_g68_r1p1 0
++
+ static inline bool panfrost_has_hw_issue(const struct panfrost_device *pfdev,
+ 					 enum panfrost_hw_issue issue)
+ {
+diff --git a/drivers/gpu/drm/panfrost/panfrost_gpu.c b/drivers/gpu/drm/panfrost/panfrost_gpu.c
+--- a/drivers/gpu/drm/panfrost/panfrost_gpu.c
++++ b/drivers/gpu/drm/panfrost/panfrost_gpu.c
+@@ -242,6 +242,14 @@
+ 	/* MediaTek MT8188 Mali-G57 MC3 */
+ 	GPU_MODEL(g57, 0x9093,
+ 		GPU_REV(g57, 0, 0)),
++
++	/* MediaTek MT6877 Mali-G68 (LBEX, raw product ID 0x9204).
++	 * panfrost_model_cmp() normalizes MediaTek IDs with & 0xf00f,
++	 * so the table entry must be 0x9004.  G68 r1p1 is the part used
++	 * on MT6877; r1p0 needs the TTRX_3485 workaround.
++	 */
++	GPU_MODEL(g68, 0x9004,
++		GPU_REV(g68, 1, 0), GPU_REV(g68, 1, 1)),
+ 	{0},
+ };
+ 
+diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
+@@ -1093,6 +1093,9 @@
+ 
+ static const char * const mediatek_pm_domains[] = { "core0", "core1", "core2",
+ 						    "core3", "core4" };
++static const char * const mediatek_mt6877_pm_domains[] = {
++	"core0", "core1", "core2", "core3"
++};
+ /*
+  * The old data with two power supplies for MT8183 is here only to
+  * keep retro-compatibility with older devicetrees, as DVFS will
+@@ -1140,6 +1143,14 @@
+ 	.num_pm_domains = 5,
+ 	.pm_domain_names = mediatek_pm_domains,
+ 	.pm_features = BIT(GPU_PM_CLK_DIS) | BIT(GPU_PM_VREG_OFF),
++	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
++};
++
++static const struct panfrost_compatible mediatek_mt6877_data = {
++	.num_supplies = ARRAY_SIZE(default_supplies) - 1,
++	.supply_names = default_supplies,
++	.num_pm_domains = 4,
++	.pm_domain_names = mediatek_mt6877_pm_domains,
+ 	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
+ };
+ 
+@@ -1175,6 +1186,7 @@
+ 	{ .compatible = "mediatek,mt8183b-mali", .data = &mediatek_mt8183_b_data },
+ 	{ .compatible = "mediatek,mt8186-mali", .data = &mediatek_mt8186_data },
+ 	{ .compatible = "mediatek,mt8188-mali", .data = &mediatek_mt8188_data },
++	{ .compatible = "mediatek,mt6877-mali", .data = &mediatek_mt6877_data },
+ 	{ .compatible = "mediatek,mt8192-mali", .data = &mediatek_mt8192_data },
+ 	{ .compatible = "mediatek,mt8370-mali", .data = &mediatek_mt8370_data },
+ 	{ .compatible = "allwinner,sun50i-h616-mali", .data = &default_pm_rt_data },

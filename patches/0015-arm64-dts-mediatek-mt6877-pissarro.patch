@@ -1,0 +1,659 @@
+Subject: [PATCH] arm64: dts: mediatek: add MT6877 pissarro board
+
+Add the MT6877 SoC skeleton, the pissarro board DTS and the DTBO stubs
+needed because LK requires nodes from the stock DTBO to be present.
+The board DTS is assembled against the stock bootloader DTB, so it is
+not a standalone upstream device tree yet.
+
+diff --git a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
+--- a/arch/arm64/boot/dts/mediatek/Makefile
++++ b/arch/arm64/boot/dts/mediatek/Makefile
+@@ -188,3 +188,6 @@
+ DTC_FLAGS_mt7988a-bananapi-bpi-r4-pro-4e := -@
+ DTC_FLAGS_mt7988a-bananapi-bpi-r4-pro-8x := -@
+ DTC_FLAGS_mt8395-radxa-nio-12l := -@
++
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6877-pissarro.dtb
++DTC_FLAGS_mt6877-pissarro := -@
+diff --git a/arch/arm64/boot/dts/mediatek/mt6877.dtsi b/arch/arm64/boot/dts/mediatek/mt6877.dtsi
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6877.dtsi
+@@ -0,0 +1,290 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++/*
++ * Minimal MediaTek MT6877 (Dimensity 920) SoC description for the
++ * first-light bring-up.  Only the blocks needed to reach userspace with
++ * simpledrm/fbcon, pstore and a USB gadget are described here.
++ */
++
++#include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/phy/phy.h>
++
++/ {
++	compatible = "mediatek,mt6877";
++	interrupt-parent = <&gic>;
++	#address-cells = <2>;
++	#size-cells = <2>;
++
++	aliases {
++		serial0 = &uart0;
++	};
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		cpu0: cpu@0 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x000>;
++			enable-method = "psci";
++		};
++
++		cpu1: cpu@100 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x100>;
++			enable-method = "psci";
++		};
++
++		cpu2: cpu@200 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x200>;
++			enable-method = "psci";
++		};
++
++		cpu3: cpu@300 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x300>;
++			enable-method = "psci";
++		};
++
++		cpu4: cpu@400 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x400>;
++			enable-method = "psci";
++		};
++
++		cpu5: cpu@500 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a55";
++			reg = <0x500>;
++			enable-method = "psci";
++		};
++
++		cpu6: cpu@600 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a78";
++			reg = <0x600>;
++			enable-method = "psci";
++		};
++
++		cpu7: cpu@700 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a78";
++			reg = <0x700>;
++			enable-method = "psci";
++		};
++	};
++
++	psci {
++		compatible = "arm,psci-1.0";
++		method = "smc";
++	};
++
++	timer {
++		compatible = "arm,armv8-timer";
++		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_PPI 14 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_PPI 11 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_PPI 10 IRQ_TYPE_LEVEL_HIGH>;
++		always-on;
++	};
++
++	gic: interrupt-controller@c000000 {
++		compatible = "arm,gic-v3";
++		reg = <0 0x0c000000 0 0x40000>,
++		      <0 0x0c040000 0 0x200000>;
++		#interrupt-cells = <3>;
++		#address-cells = <2>;
++		#size-cells = <2>;
++		#redistributor-regions = <1>;
++		interrupt-controller;
++		interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
++	};
++
++	clk26m: oscillator {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <26000000>;
++		clock-output-names = "clk26m";
++	};
++
++	reg_vusb33: regulator-vusb33 {
++		compatible = "regulator-fixed";
++		regulator-name = "vusb33";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		regulator-always-on;
++	};
++
++	memory@40000000 {
++		device_type = "memory";
++		reg = <0 0x40000000 0x2 0x00000000>;
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/*
++		 * LK reserves this as "mediatek,framebuffer" without no-map.
++		 * The local of_reserved_mem quirk treats this compatible as
++		 * no-map so simpledrm can memremap() it write-combined.
++		 */
++		framebuffer_mem: framebuffer@7ba10000 {
++			compatible = "mediatek,framebuffer";
++			reg = <0 0x7ba10000 0 0x1df0000>;
++		};
++
++		/* LK passes the ramoops layout via module parameters. */
++		pstore_mem: pstore@48090000 {
++			compatible = "mediatek,pstore";
++			reg = <0 0x48090000 0 0xe0000>;
++			no-map;
++		};
++	};
++
++#include "lk-dtbo-stubs.dtsi"
++
++	/*
++	 * LK's ADSP boot path asserts if these nodes are missing.  The
++	 * mainline kernel does not bind them, but LK must find the same
++	 * adsp_common/adsp_core_0 description as in the stock DTB.
++	 */
++	adsp_common: adsp_common@10800000 {
++		compatible = "mediatek,adsp_common";
++		reg = <0 0x1080b000 0 0x50>,
++		      <0 0x10806000 0 0x100>,
++		      <0 0x10806100 0 0x04>,
++		      <0 0x1080610c 0 0x04>,
++		      <0 0x1080b050 0 0x04>,
++		      <0 0x10807000 0 0x100>,
++		      <0 0x10807100 0 0x04>,
++		      <0 0x1080710c 0 0x04>,
++		      <0 0x1080b054 0 0x04>,
++		      <0 0x10808000 0 0x100>,
++		      <0 0x10808100 0 0x04>,
++		      <0 0x1080810c 0 0x04>,
++		      <0 0x1080b058 0 0x04>,
++		      <0 0x10809000 0 0x100>,
++		      <0 0x10809100 0 0x04>,
++		      <0 0x1080910c 0 0x04>,
++		      <0 0x1080b05c 0 0x04>;
++		reg-names = "cfg_secure",
++			    "mbox0_base", "mbox0_set", "mbox0_clr", "mbox0_init",
++			    "mbox1_base", "mbox1_set", "mbox1_clr", "mbox1_init",
++			    "mbox2_base", "mbox2_set", "mbox2_clr", "mbox2_init",
++			    "mbox3_base", "mbox3_set", "mbox3_clr", "mbox3_init";
++		interrupts = <GIC_SPI 538 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 539 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 540 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 541 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "mbox0", "mbox1", "mbox2", "mbox3";
++		#mbox-cells = <1>;
++		adsp-rsv-ipidma-a = <0x200000>;
++		adsp-rsv-logger-a = <0x80000>;
++		adsp-rsv-dbg-dump-a = <0x80000>;
++		adsp-rsv-core-dump-a = <0x400>;
++		adsp-rsv-audio = <0x5c0000>;
++	};
++
++	adsp_core0: adsp_core0@10820000 {
++		compatible = "mediatek,adsp_core_0";
++		reg = <0 0x10800000 0 0x6000>,
++		      <0 0x10840000 0 0x9000>,
++		      <0 0x10820000 0 0x8000>;
++		system = <0 0x56000000 0 0xa00000>;
++		interrupts = <GIC_SPI 532 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 534 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 536 IRQ_TYPE_LEVEL_HIGH>;
++		mboxes = <&adsp_common 0>, <&adsp_common 1>;
++	};
++
++	chosen: chosen {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		/*
++		 * LK's bootargs fixup expects a base property in the DTB;
++		 * the boot.img cmdline is appended after this.
++		 */
++		bootargs = "console=tty0 console=ttyS0,921600n1 root=/dev/ram vmalloc=400M slub_debug=OFZPU swiotlb=noforce initcall_debug=1";
++		kaslr-seed = <0 0>;
++
++		framebuffer0: framebuffer@7ba10000 {
++			compatible = "simple-framebuffer";
++			reg = <0 0x7ba10000 0 0x1df0000>;
++			width = <1080>;
++			height = <2400>;
++			stride = <4320>;
++			format = "a8r8g8b8";
++			memory-region = <&framebuffer_mem>;
++		};
++	};
++
++	soc {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		uart0: serial@11002000 {
++			compatible = "mediatek,mt6877-uart", "mediatek,mt6577-uart";
++			reg = <0 0x11002000 0 0x1000>;
++			interrupts = <GIC_SPI 141 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&clk26m>;
++			clock-names = "baud";
++			status = "okay";
++		};
++
++		/* LK's mt_boot.c:1003 requires this node. */
++		sleep@10006000 {
++			compatible = "mediatek,sleep";
++			reg = <0 0x10006000 0 0x1000>;
++			interrupts = <GIC_SPI 266 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 267 IRQ_TYPE_LEVEL_HIGH>;
++		};
++
++		watchdog@10007000 {
++			compatible = "mediatek,mt6877-wdt", "mediatek,mt6589-wdt";
++			reg = <0 0x10007000 0 0x1000>;
++			interrupts = <GIC_SPI 109 IRQ_TYPE_LEVEL_HIGH>;
++		};
++
++		usb0: usb@11201000 {
++			compatible = "mediatek,mtu3";
++			reg = <0 0x11201000 0 0x3000>,
++			      <0 0x11203e00 0 0x100>;
++			reg-names = "mac", "ippc";
++			interrupts = <GIC_SPI 128 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "ssusb_mac";
++			phys = <&mainline_usb0_port0 PHY_TYPE_USB2>;
++			phy-names = "port0_phy";
++			vusb33-supply = <&reg_vusb33>;
++			dr_mode = "peripheral";
++			maximum-speed = "high-speed";
++			mediatek,u3p-dis-msk = <0x1>;
++			status = "okay";
++		};
++
++		mainline_usb0phy: t-phy@11e40000 {
++			compatible = "mediatek,mt8195-tphy", "mediatek,generic-tphy-v3";
++			reg = <0 0x11e40000 0 0x10000>;
++			#address-cells = <1>;
++			#size-cells = <1>;
++			ranges = <0 0 0x11e40000 0x10000>;
++			status = "okay";
++
++			mainline_usb0_port0: usb-phy@0 {
++				reg = <0 0x800>;
++				clocks = <&clk26m>, <&clk26m>;
++				clock-names = "ref", "da_ref";
++				#phy-cells = <1>;
++			};
++		};
++	};
++};
+diff --git a/arch/arm64/boot/dts/mediatek/mt6877-pissarro.dts b/arch/arm64/boot/dts/mediatek/mt6877-pissarro.dts
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6877-pissarro.dts
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++/*
++ * Xiaomi Redmi Note 11 Pro / Pro+ 5G (pissarro / pissarropro)
++ * Minimal first-light device tree.
++ */
++
++/dts-v1/;
++
++#include "mt6877.dtsi"
++
++
++/ {
++	model = "Xiaomi Redmi Note 11 Pro/Pro+ (pissarro)";
++	compatible = "xiaomi,pissarro", "mediatek,mt6877";
++};
+diff --git a/arch/arm64/boot/dts/mediatek/lk-dtbo-stubs.dtsi b/arch/arm64/boot/dts/mediatek/lk-dtbo-stubs.dtsi
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/lk-dtbo-stubs.dtsi
+@@ -0,0 +1,297 @@
++/* Generated from the stock dtbo __fixups__: keep the vendor overlays
++ * applicable to the minimal mainline DTB. */
++lk-dtbo-stubs {
++	#address-cells = <1>;
++	#size-cells = <0>;
++
++	accdet: accdet {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	auxadc: auxadc {
++		#address-cells = <1>;
++		#size-cells = <0>;
++		#io-channel-cells = <1>;
++	};
++
++	bat_gm30: bat_gm30 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	dispsys_config: dispsys_config {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	dsi0: dsi0 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	dsi_te: dsi_te {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	fusb340: fusb340 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	goodix_fp: goodix_fp {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	gpio: gpio {
++		#address-cells = <1>;
++		#size-cells = <0>;
++		gpio-controller;
++		#gpio-cells = <2>;
++	};
++
++	gpio_usage_mapping: gpio_usage_mapping {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	gps: gps {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	i2c0: i2c0 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	i2c1: i2c1 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	i2c10: i2c10 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	i2c11: i2c11 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	i2c2: i2c2 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	i2c3: i2c3 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	i2c4: i2c4 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	i2c5: i2c5 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	i2c6: i2c6 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	i2c7: i2c7 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	i2c8: i2c8 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	i2c9: i2c9 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	irq_nfc: irq_nfc {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	irtx_pwm: irtx_pwm {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	kd_camera_hw1: kd_camera_hw1 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	keypad: keypad {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	md1_sim1_hot_plug_eint: md1_sim1_hot_plug_eint {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	md1_sim2_hot_plug_eint: md1_sim2_hot_plug_eint {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	md_auxadc: md_auxadc {
++		#address-cells = <1>;
++		#size-cells = <0>;
++		#io-channel-cells = <1>;
++	};
++
++	mrdump_ext_rst: mrdump_ext_rst {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	msdc1: msdc1 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	msdc1_ins: msdc1_ins {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	mt6360_ldo: mt6360_ldo {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	mt6360_pmic: mt6360_pmic {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	mt6360_pmu: mt6360_pmu {
++		#address-cells = <1>;
++		#size-cells = <0>;
++		interrupt-controller;
++		#interrupt-cells = <2>;
++	};
++
++	mt6360_typec: mt6360_typec {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	mt_pmic_vcamio_ldo_reg: mt_pmic_vcamio_ldo_reg {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	mt_pmic_vtp_ldo_reg: mt_pmic_vtp_ldo_reg {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	mtkfb: mtkfb {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	odm: odm {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	pio: pio {
++		#address-cells = <1>;
++		#size-cells = <0>;
++		gpio-controller;
++		#gpio-cells = <2>;
++		interrupt-controller;
++		#interrupt-cells = <2>;
++	};
++
++	pissarro_charger: pissarro_charger {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	pissarro_pd_cp_manager: pissarro_pd_cp_manager {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	pissarro_qc_cp_manager: pissarro_qc_cp_manager {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	pissarropro_charger: pissarropro_charger {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	pissarropro_pd_cp_manager: pissarropro_pd_cp_manager {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	pmic_clock_buffer_ctrl: pmic_clock_buffer_ctrl {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	ps5169: ps5169 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	spi1: spi1 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	spi5: spi5 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	subpmic_pmu_eint: subpmic_pmu_eint {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	tboard_thermistor6: tboard_thermistor6 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	touch: touch {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	touch_panel: touch_panel {
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	usb0phy: usb0phy {
++		#address-cells = <1>;
++		#size-cells = <0>;
++		#phy-cells = <1>;
++	};
++};
+diff --git a/arch/arm64/boot/dts/mediatek/mainline-dtbo.dts b/arch/arm64/boot/dts/mediatek/mainline-dtbo.dts
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mainline-dtbo.dts
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++/*
++ * Mainline DTBO for slot A.  This intentionally replaces the stock
++ * vendor DTBO: the stock overlays target 57 vendor labels and are not
++ * needed by the mainline DTB.  Keeping a single, harmless fragment
++ * makes LK's overlay step deterministic.
++ */
++
++/dts-v1/;
++/plugin/;
++
++/ {
++	fragment@0 {
++		target = <&chosen>;
++
++		__overlay__ {
++			mainline,dtbo = "pissarro";
++		};
++	};
++};

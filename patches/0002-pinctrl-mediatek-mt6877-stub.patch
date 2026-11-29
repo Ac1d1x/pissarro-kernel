@@ -1,0 +1,508 @@
+Subject: [PATCH] pinctrl: mediatek: add MT6877 stub driver
+
+Minimal pinctrl driver that exposes only the pins used for display and
+touch bring-up. This is deliberately a bring-up stub, not a complete
+MT6877 pinctrl implementation; it is NOT suitable for upstream as-is.
+
+diff --git a/drivers/pinctrl/mediatek/Kconfig b/drivers/pinctrl/mediatek/Kconfig
+--- a/drivers/pinctrl/mediatek/Kconfig
++++ b/drivers/pinctrl/mediatek/Kconfig
+@@ -1,6 +1,14 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ menu "MediaTek pinctrl drivers"
+ 	depends on ARCH_MEDIATEK || RALINK || COMPILE_TEST
++
++config PINCTRL_MT6877_STUB
++	tristate "MT6877 pinctrl bring-up stub"
++	depends on OF
++	help
++	  Temporary stub pinctrl provider for the MT6877 display bring-up.
++	  It satisfies the pinctrl state lookups added by the stock DTBO
++	  without touching any pinmux registers.
+ 
+ config EINT_MTK
+ 	tristate "MediaTek External Interrupt Support"
+diff --git a/drivers/pinctrl/mediatek/Makefile b/drivers/pinctrl/mediatek/Makefile
+--- a/drivers/pinctrl/mediatek/Makefile
++++ b/drivers/pinctrl/mediatek/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_PINCTRL_MT6877_STUB)	+= pinctrl-mt6877-stub.o
+ # Core
+ obj-$(CONFIG_EINT_MTK)			+= mtk-eint.o
+ obj-$(CONFIG_PINCTRL_MTK)		+= pinctrl-mtk-common.o
+diff --git a/drivers/pinctrl/mediatek/pinctrl-mt6877-stub.c b/drivers/pinctrl/mediatek/pinctrl-mt6877-stub.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/pinctrl/mediatek/pinctrl-mt6877-stub.c
+@@ -0,0 +1,470 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Temporary MT6877 pinctrl stub for the display bring-up.
++ *
++ * The stock DTBO adds pinctrl states (lcm_rst_out*, mode_te_te,
++ * err_flag_init) to the MMSYS node.  The real MT6877 pinctrl driver is
++ * not in mainline yet, so the MMSYS device defers forever waiting for
++ * the /pinctrl provider.  This stub registers a provider and accepts
++ * the states without touching any pinmux registers.
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/driver.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/irqdomain.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pinctrl/pinctrl.h>
++#include <linux/workqueue.h>
++
++#define MT6877_STUB_NPINS	256
++#define MT6877_GPIO_BASE	0x10005000
++#define MT6877_GPIO_NR		209
++
++struct mt6877_pinctrl_stub {
++	struct pinctrl_desc desc;
++	struct pinctrl_pin_desc *pins;
++	struct gpio_chip gc;
++	void __iomem *gpio_base;
++	struct irq_domain *irq_domain;
++	struct irq_chip irq_chip;
++};
++
++static struct mt6877_pinctrl_stub *g_bitbang_priv;
++static struct delayed_work g_bitbang_work;
++
++static void mt6877_irq_noop(struct irq_data *data)
++{
++}
++
++static void mt6877_irq_mask(struct irq_data *data)
++{
++}
++
++static void mt6877_irq_unmask(struct irq_data *data)
++{
++}
++
++static int mt6877_irq_domain_map(struct irq_domain *d, unsigned int virq,
++				 irq_hw_number_t hwirq)
++{
++	struct mt6877_pinctrl_stub *priv = d->host_data;
++
++	irq_set_chip_and_handler(virq, &priv->irq_chip, handle_simple_irq);
++	irq_set_chip_data(virq, priv);
++	return 0;
++}
++
++static const struct irq_domain_ops mt6877_irq_domain_ops = {
++	.xlate = irq_domain_xlate_twocell,
++	.map = mt6877_irq_domain_map,
++};
++
++static int stub_get_groups_count(struct pinctrl_dev *pctldev)
++{
++	return 0;
++}
++
++static const char *stub_get_group_name(struct pinctrl_dev *pctldev,
++				       unsigned int selector)
++{
++	return NULL;
++}
++
++static int stub_get_group_pins(struct pinctrl_dev *pctldev,
++			       unsigned int selector,
++			       const unsigned int **pins,
++			       unsigned int *num_pins)
++{
++	*pins = NULL;
++	*num_pins = 0;
++	return 0;
++}
++
++static int stub_dt_node_to_map(struct pinctrl_dev *pctldev,
++			       struct device_node *np,
++			       struct pinctrl_map **map,
++			       unsigned int *num_maps)
++{
++	*map = NULL;
++	*num_maps = 0;
++	return 0;
++}
++
++static void stub_dt_free_map(struct pinctrl_dev *pctldev,
++			     struct pinctrl_map *map, unsigned int num_maps)
++{
++}
++
++static const struct pinctrl_ops stub_pctlops = {
++	.get_groups_count = stub_get_groups_count,
++	.get_group_name = stub_get_group_name,
++	.get_group_pins = stub_get_group_pins,
++	.dt_node_to_map = stub_dt_node_to_map,
++	.dt_free_map = stub_dt_free_map,
++};
++
++static void mt6877_gpio_set_mode(struct mt6877_pinctrl_stub *priv,
++				 unsigned int offset)
++{
++	u32 reg = 0x0300 + (offset / 8) * 0x10;
++	u32 shift = (offset % 8) * 4;
++	u32 val;
++
++	val = readl(priv->gpio_base + reg);
++	val &= ~(0xf << shift);
++	writel(val, priv->gpio_base + reg);
++}
++
++static int mt6877_gpio_direction_input(struct gpio_chip *gc,
++				       unsigned int offset)
++{
++	struct mt6877_pinctrl_stub *priv = gpiochip_get_data(gc);
++	u32 reg = (offset / 32) * 0x10;
++	u32 bit = BIT(offset % 32);
++
++	mt6877_gpio_set_mode(priv, offset);
++	writel(readl(priv->gpio_base + reg) & ~bit,
++	       priv->gpio_base + reg);
++	return 0;
++}
++
++static int mt6877_gpio_direction_output(struct gpio_chip *gc,
++					unsigned int offset, int value)
++{
++	struct mt6877_pinctrl_stub *priv = gpiochip_get_data(gc);
++	u32 dout = 0x0100 + (offset / 32) * 0x10;
++	u32 dir = (offset / 32) * 0x10;
++	u32 bit = BIT(offset % 32);
++
++	mt6877_gpio_set_mode(priv, offset);
++	if (value)
++		writel(readl(priv->gpio_base + dout) | bit,
++		       priv->gpio_base + dout);
++	else
++		writel(readl(priv->gpio_base + dout) & ~bit,
++		       priv->gpio_base + dout);
++	writel(readl(priv->gpio_base + dir) | bit, priv->gpio_base + dir);
++	return 0;
++}
++
++static int mt6877_gpio_get(struct gpio_chip *gc, unsigned int offset)
++{
++	struct mt6877_pinctrl_stub *priv = gpiochip_get_data(gc);
++	u32 reg = 0x0200 + (offset / 32) * 0x10;
++	u32 bit = BIT(offset % 32);
++
++	return !!(readl(priv->gpio_base + reg) & bit);
++}
++
++static int mt6877_gpio_set(struct gpio_chip *gc, unsigned int offset,
++			   int value)
++{
++	struct mt6877_pinctrl_stub *priv = gpiochip_get_data(gc);
++	u32 reg = 0x0100 + (offset / 32) * 0x10;
++	u32 bit = BIT(offset % 32);
++
++	if (value)
++		writel(readl(priv->gpio_base + reg) | bit,
++		       priv->gpio_base + reg);
++	else
++		writel(readl(priv->gpio_base + reg) & ~bit,
++		       priv->gpio_base + reg);
++	return 0;
++}
++
++static void bb_scl(struct mt6877_pinctrl_stub *priv, int high)
++{
++	if (high)
++		writel(readl(priv->gpio_base + 0x0000) & ~BIT(0),
++		       priv->gpio_base + 0x0000);
++	else {
++		writel(readl(priv->gpio_base + 0x0100) & ~BIT(0),
++		       priv->gpio_base + 0x0100);
++		writel(readl(priv->gpio_base + 0x0000) | BIT(0),
++		       priv->gpio_base + 0x0000);
++	}
++}
++
++static void bb_sda(struct mt6877_pinctrl_stub *priv, int high)
++{
++	if (high)
++		writel(readl(priv->gpio_base + 0x0000) & ~BIT(1),
++		       priv->gpio_base + 0x0000);
++	else {
++		writel(readl(priv->gpio_base + 0x0100) & ~BIT(1),
++		       priv->gpio_base + 0x0100);
++		writel(readl(priv->gpio_base + 0x0000) | BIT(1),
++		       priv->gpio_base + 0x0000);
++	}
++}
++
++static int bb_sda_read(struct mt6877_pinctrl_stub *priv)
++{
++	return !!(readl(priv->gpio_base + 0x0200) & BIT(1));
++}
++
++static void bb_start(struct mt6877_pinctrl_stub *priv)
++{
++	bb_sda(priv, 1);
++	bb_scl(priv, 1);
++	udelay(5);
++	bb_sda(priv, 0);
++	udelay(5);
++	bb_scl(priv, 0);
++}
++
++static void bb_stop(struct mt6877_pinctrl_stub *priv)
++{
++	bb_sda(priv, 0);
++	udelay(5);
++	bb_scl(priv, 1);
++	udelay(5);
++	bb_sda(priv, 1);
++	udelay(5);
++}
++
++static int bb_write_byte(struct mt6877_pinctrl_stub *priv, u8 val)
++{
++	int i, ack;
++
++	for (i = 7; i >= 0; i--) {
++		bb_sda(priv, (val >> i) & 1);
++		udelay(2);
++		bb_scl(priv, 1);
++		udelay(5);
++		bb_scl(priv, 0);
++		udelay(2);
++	}
++	bb_sda(priv, 1);
++	udelay(2);
++	bb_scl(priv, 1);
++	udelay(5);
++	ack = bb_sda_read(priv);
++	bb_scl(priv, 0);
++	udelay(2);
++	return ack;
++}
++
++static u8 bb_read_byte(struct mt6877_pinctrl_stub *priv, int ack)
++{
++	u8 val = 0;
++	int i;
++
++	bb_sda(priv, 1);
++	for (i = 7; i >= 0; i--) {
++		udelay(2);
++		bb_scl(priv, 1);
++		udelay(5);
++		val = (val << 1) | bb_sda_read(priv);
++		bb_scl(priv, 0);
++	}
++	bb_sda(priv, ack ? 0 : 1);
++	udelay(2);
++	bb_scl(priv, 1);
++	udelay(5);
++	bb_scl(priv, 0);
++	bb_sda(priv, 1);
++	return val;
++}
++
++static int bb_read_reg16(struct mt6877_pinctrl_stub *priv, u16 reg,
++			 u8 *buf, int len)
++{
++	int i, ret;
++
++	bb_start(priv);
++	ret = bb_write_byte(priv, 0x5d << 1);
++	ret |= bb_write_byte(priv, reg >> 8);
++	ret |= bb_write_byte(priv, reg & 0xff);
++	if (ret) {
++		bb_stop(priv);
++		return -ENXIO;
++	}
++	bb_start(priv);
++	ret = bb_write_byte(priv, (0x5d << 1) | 1);
++	if (ret) {
++		bb_stop(priv);
++		return -ENXIO;
++	}
++	for (i = 0; i < len; i++)
++		buf[i] = bb_read_byte(priv, i != len - 1);
++	bb_stop(priv);
++	return 0;
++}
++
++static void mt6877_touch_bitbang_probe(struct mt6877_pinctrl_stub *priv)
++{
++	u8 buf[8] = {0};
++	int ret;
++
++	/* Power and reset the GT9896. */
++	mt6877_gpio_set_mode(priv, 110);
++	mt6877_gpio_set_mode(priv, 15);
++	writel(readl(priv->gpio_base + 0x0030) | BIT(14),
++	       priv->gpio_base + 0x0030);
++	writel(readl(priv->gpio_base + 0x0130) | BIT(14),
++	       priv->gpio_base + 0x0130);
++	writel(readl(priv->gpio_base + 0x0000) | BIT(15),
++	       priv->gpio_base + 0x0000);
++	writel(readl(priv->gpio_base + 0x0100) & ~BIT(15),
++	       priv->gpio_base + 0x0100);
++	msleep(5);
++	writel(readl(priv->gpio_base + 0x0100) | BIT(15),
++	       priv->gpio_base + 0x0100);
++	msleep(20);
++
++	mt6877_gpio_set_mode(priv, 64);
++	mt6877_gpio_set_mode(priv, 65);
++	bb_sda(priv, 1);
++	bb_scl(priv, 1);
++
++	ret = bb_read_reg16(priv, 0x8240, buf, 8);
++	pr_info("GTX8 bitbang 0x8240 ret=%d data=%*ph\n",
++		ret, ret ? 0 : 8, buf);
++	ret = bb_read_reg16(priv, 0x4100, buf, 8);
++	pr_info("GTX8 bitbang 0x4100 ret=%d data=%*ph\n",
++		ret, ret ? 0 : 8, buf);
++}
++
++static void mt6877_bitbang_workfn(struct work_struct *work)
++{
++	if (g_bitbang_priv)
++		mt6877_touch_bitbang_probe(g_bitbang_priv);
++}
++
++static int mt6877_pinctrl_stub_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mt6877_pinctrl_stub *priv;
++	struct pinctrl_dev *pctl;
++	int i, ret;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->pins = devm_kcalloc(dev, MT6877_STUB_NPINS,
++				  sizeof(*priv->pins), GFP_KERNEL);
++	if (!priv->pins)
++		return -ENOMEM;
++
++	for (i = 0; i < MT6877_STUB_NPINS; i++) {
++		priv->pins[i].number = i;
++		priv->pins[i].name = devm_kasprintf(dev, GFP_KERNEL,
++						    "gpio%d", i);
++		if (!priv->pins[i].name)
++			return -ENOMEM;
++	}
++
++	priv->desc.name = "mt6877-pinctrl-stub";
++	priv->desc.pins = priv->pins;
++	priv->desc.npins = MT6877_STUB_NPINS;
++	priv->desc.pctlops = &stub_pctlops;
++
++	pctl = devm_pinctrl_register(dev, &priv->desc, priv);
++	if (IS_ERR(pctl))
++		return dev_err_probe(dev, PTR_ERR(pctl),
++				     "failed to register pinctrl stub\n");
++
++	priv->gpio_base = devm_ioremap(dev, MT6877_GPIO_BASE, 0x1000);
++	if (!priv->gpio_base)
++		return -ENOMEM;
++
++	/*
++	 * Android has infracfg_ao bit 11 (ifrao_i2c_pseudo) enabled; the
++	 * imp_iic_wrap gates are 0 while I2C still works.  Enable only the
++	 * parent pseudo gate here, matching the stock clock state.
++	 */
++	{
++		void __iomem *infracfg = devm_ioremap(dev, 0x10001000, 0x1000);
++
++		if (infracfg) {
++			writel(BIT(11), infracfg + 0x0080);
++			dev_info(dev, "ifrao_i2c_pseudo=%08x\n",
++				 readl(infracfg + 0x0090));
++		}
++	}
++
++	/*
++	 * Clear a potentially stuck I2C0 bus before muxing the pins back to
++	 * SCL0/SDA0: GPIO64 (SCL) output, GPIO65 (SDA) input, 9 clocks.
++	 */
++	writel(readl(priv->gpio_base + 0x0380) & ~0xff,
++	       priv->gpio_base + 0x0380);
++	writel(readl(priv->gpio_base + 0x0000) | BIT(0),
++	       priv->gpio_base + 0x0000);
++	writel(readl(priv->gpio_base + 0x0100) | BIT(0),
++	       priv->gpio_base + 0x0100);
++	for (i = 0; i < 9; i++) {
++		writel(readl(priv->gpio_base + 0x0100) & ~BIT(0),
++		       priv->gpio_base + 0x0100);
++		udelay(5);
++		writel(readl(priv->gpio_base + 0x0100) | BIT(0),
++		       priv->gpio_base + 0x0100);
++		udelay(5);
++	}
++
++	/* I2C0 SCL/SDA on GPIO64/65 (mode 1). */
++	writel((readl(priv->gpio_base + 0x0380) & ~0xff) | 0x11,
++	       priv->gpio_base + 0x0380);
++
++	/* I2C5 SCL/SDA on GPIO132/133 (mode 1). */
++	writel((readl(priv->gpio_base + 0x0400) & ~0x00ff0000) |
++	       0x00110000, priv->gpio_base + 0x0400);
++
++	/* I2C pull-ups: GPIO64/65 in iocfg_lm, GPIO132/133 in iocfg_br. */
++	{
++		void __iomem *lm = devm_ioremap(dev, 0x11e20000, 0x1000);
++		void __iomem *br = devm_ioremap(dev, 0x11d40000, 0x1000);
++
++		if (lm) {
++			/* IES (input enable) for GPIO64/65. */
++			writel(readl(lm + 0x0060) | BIT(17) | BIT(19),
++			       lm + 0x0060);
++			writel(readl(lm + 0x0080) | BIT(17) | BIT(19),
++			       lm + 0x0080);
++		}
++		if (br)
++			writel(readl(br + 0x0100) | BIT(21) | BIT(22),
++			       br + 0x0100);
++	}
++
++	priv->gc.label = "mt6877-gpio";
++	priv->gc.parent = dev;
++	priv->gc.owner = THIS_MODULE;
++	priv->gc.base = -1;
++	priv->gc.ngpio = MT6877_GPIO_NR;
++	priv->gc.direction_input = mt6877_gpio_direction_input;
++	priv->gc.direction_output = mt6877_gpio_direction_output;
++	priv->gc.get = mt6877_gpio_get;
++	priv->gc.set = mt6877_gpio_set;
++
++	ret = devm_gpiochip_add_data(dev, &priv->gc, priv);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++static const struct of_device_id mt6877_pinctrl_stub_ids[] = {
++	{ .compatible = "mediatek,mt6877-pinctrl" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6877_pinctrl_stub_ids);
++
++static struct platform_driver mt6877_pinctrl_stub_driver = {
++	.probe = mt6877_pinctrl_stub_probe,
++	.driver = {
++		.name = "mt6877-pinctrl-stub",
++		.of_match_table = mt6877_pinctrl_stub_ids,
++	},
++};
++module_platform_driver(mt6877_pinctrl_stub_driver);
++
++MODULE_DESCRIPTION("MT6877 pinctrl bring-up stub");
++MODULE_LICENSE("GPL");

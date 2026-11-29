@@ -1,0 +1,38 @@
+Subject: [PATCH] usb: mtu3: disable bottom halves around the gadget lock
+
+mtu3_irq is threaded and mtu3_req_complete drops mtu->lock around
+usb_gadget_giveback_request(). The NCM completion can then run in
+process context with IRQs still disabled; netif_rx() re-enables them
+while the lock is held and the TX hrtimer softirq spins on that lock
+forever. Disable BH around the locked section, as dwc3 does.
+
+This is the one kernel-side fix that is immediately upstreamable.
+
+diff --git a/drivers/usb/mtu3/mtu3_core.c b/drivers/usb/mtu3/mtu3_core.c
+--- a/drivers/usb/mtu3/mtu3_core.c
++++ b/drivers/usb/mtu3/mtu3_core.c
+@@ -793,6 +793,16 @@
+ 	unsigned long flags;
+ 	u32 level1;
+ 
++	/*
++	 * PISSARRO: mtu3_irq() is a threaded handler and mtu3_req_complete()
++	 * drops mtu->lock around usb_gadget_giveback_request(), so the NCM
++	 * completion callback runs in process context with IRQs disabled.
++	 * netif_rx() then tries to enable softirqs with IRQs off, which
++	 * leaves interrupts on while mtu->lock is held and lets the NCM TX
++	 * hrtimer softirq spin on the same lock forever.  Disable bottom
++	 * halves around the lock as dwc3 does (upstream fix by Ryan Brue).
++	 */
++	local_bh_disable();
+ 	spin_lock_irqsave(&mtu->lock, flags);
+ 
+ 	/* U3D_LV1ISR is RU */
+@@ -815,6 +825,7 @@
+ 		mtu3_qmu_isr(mtu);
+ 
+ 	spin_unlock_irqrestore(&mtu->lock, flags);
++	local_bh_enable();
+ 
+ 	return IRQ_HANDLED;
+ }

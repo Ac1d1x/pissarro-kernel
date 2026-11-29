@@ -1,0 +1,71 @@
+Subject: [PATCH] LOCAL / NOT FOR UPSTREAM: bring-up markers and futex workaround
+
+init/main.c writes debug markers into the reserved minirdump area;
+init/Kconfig and kernel/futex/core.c disable the private futex hash as
+a workaround for a 7.2.0 bug that is already fixed in 7.2.15. Drop this
+patch entirely when preparing the tree for release.
+
+diff --git a/init/main.c b/init/main.c
+--- a/init/main.c
++++ b/init/main.c
+@@ -40,6 +40,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/kernel_stat.h>
+ #include <linux/start_kernel.h>
++#include <asm-generic/early_ioremap.h>
+ #include <linux/security.h>
+ #include <linux/smp.h>
+ #include <linux/profile.h>
+@@ -973,6 +974,21 @@
+ 		pr_notice("%s%s\n", KERNEL_CMDLINE_PREFIX, cmdline);
+ }
+ 
++
++/*
++ * Temporary bring-up marker: write a magic dword into the reserved
++ * minirdump area (0x48170000).  The Android-side memdump.ko reads it.
++ */
++static void __init md_marker(u32 magic, unsigned int slot)
++{
++	void *p = early_memremap(0x48090000, 0x1000);
++
++	if (!p)
++		return;
++	writel(magic, (void __iomem *)(p + 0x100 + slot * 4));
++	early_memunmap(p, 0x1000);
++}
++
+ asmlinkage __visible __init __no_sanitize_address __noreturn __no_stack_protector
+ void start_kernel(void)
+ {
+diff --git a/init/Kconfig b/init/Kconfig
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1854,7 +1854,9 @@
+ config FUTEX_PRIVATE_HASH
+ 	bool
+ 	depends on FUTEX && !BASE_SMALL && MMU
+-	default y
++	# PISSARRO: 7.2.0's private hash has UAF/race bugs fixed in 7.2.1+.
++	# Keep the pre-6.15 global-hash behaviour until the tree is upgraded.
++	default n
+ 
+ config FUTEX_MPOL
+ 	bool
+diff --git a/kernel/futex/core.c b/kernel/futex/core.c
+--- a/kernel/futex/core.c
++++ b/kernel/futex/core.c
+@@ -1995,6 +1995,13 @@
+ 	unsigned int threads, buckets, current_buckets = 0;
+ 	struct futex_private_hash *fph;
+ 
++	/*
++	 * PISSARRO: 7.2.0's per-mm private hash has use-after-free/race bugs
++	 * (fixed upstream in 7.2.1+).  Do not allocate it; private futexes
++	 * fall back to the global hash, which is the pre-6.15 behaviour.
++	 */
++	return 0;
++
+ 	if (!current->mm)
+ 		return 0;
+ 

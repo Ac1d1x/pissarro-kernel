@@ -1,0 +1,16 @@
+0001-i2c-mt65xx-add-mt6877-registers.patch
+0002-pinctrl-mediatek-mt6877-stub.patch
+0003-pmic-mt6877-support.patch
+0004-clk-mediatek-mt6877.patch
+0005-pmdomain-mediatek-mt6877.patch
+0006-soc-mediatek-mt6877-display-routing.patch
+0007-drm-panel-add-mode-set-op.patch
+0008-drm-mediatek-mt6877-dsc-dsi.patch
+0009-drm-panel-pissarro-k16-38-0e-0b.patch
+0010-drm-panfrost-mali-g68-mt6877.patch
+0011-iommu-smi-mt6877.patch
+0012-input-touchscreen-mt6877.patch
+0013-usb-mtu3-bh-fix.patch
+0014-of-reserved-mediatek-lk.patch
+0015-arm64-dts-mediatek-mt6877-pissarro.patch
+0016-local-bringup-debug-hacks.patch

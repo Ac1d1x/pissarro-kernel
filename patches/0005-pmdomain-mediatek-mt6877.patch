@@ -1,0 +1,121 @@
+Subject: [PATCH] pmdomain: mediatek: add MT6877 power domains
+
+Add the MT6877 power-domain data needed to bring up the GPU and display
+components. Kept separate from the clock port because it is an
+independent, mostly self-contained addition.
+
+diff --git a/drivers/pmdomain/mediatek/mtk-pm-domains.c b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.c
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+@@ -20,6 +20,7 @@
+ 
+ #include "mt6735-pm-domains.h"
+ #include "mt6795-pm-domains.h"
++#include "mt6877-pm-domains.h"
+ #include "mt6893-pm-domains.h"
+ #include "mt8167-pm-domains.h"
+ #include "mt8173-pm-domains.h"
+@@ -1207,6 +1208,10 @@
+ 		.data = &mt8189_scpsys_data,
+ 	},
+ 	{
++		.compatible = "mediatek,mt6877-power-controller",
++		.data = &mt6877_scpsys_data,
++	},
++	{
+ 		.compatible = "mediatek,mt8192-power-controller",
+ 		.data = &mt8192_scpsys_data,
+ 	},
+diff --git a/drivers/pmdomain/mediatek/mt6877-pm-domains.h b/drivers/pmdomain/mediatek/mt6877-pm-domains.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/pmdomain/mediatek/mt6877-pm-domains.h
+@@ -0,0 +1,88 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef __SOC_MEDIATEK_MT6877_PM_DOMAINS_H
++#define __SOC_MEDIATEK_MT6877_PM_DOMAINS_H
++
++#include "mtk-pm-domains.h"
++
++/*
++ * MT6877 power domain support
++ *
++ * The GPU lives in MFG0..MFG5.  Register layout is taken from the vendor
++ * clk-mt6877-pg.c: MFG0_PWR_CON = SPM+0x0e80 ... MFG5 = SPM+0x0e94,
++ * status in XPU_PWR_STATUS (SPM+0x0ef8) / 2nd (SPM+0x0efc), bits 0..5.
++ */
++enum {
++	MT6877_POWER_DOMAIN_MFG0,
++	MT6877_POWER_DOMAIN_MFG1,
++	MT6877_POWER_DOMAIN_MFG2,
++	MT6877_POWER_DOMAIN_MFG3,
++	MT6877_POWER_DOMAIN_MFG4,
++	MT6877_POWER_DOMAIN_MFG5,
++	MT6877_POWER_DOMAIN_NR,
++};
++
++static const struct scpsys_domain_data scpsys_domain_data_mt6877[] = {
++	[MT6877_POWER_DOMAIN_MFG0] = {
++		.name = "mfg0",
++		.sta_mask = BIT(0),
++		.ctl_offs = 0x0e80,
++		.pwr_sta_offs = 0x0ef8,
++		.pwr_sta2nd_offs = 0x0efc,
++		.sram_pdn_bits = GENMASK(8, 8),
++		.sram_pdn_ack_bits = GENMASK(12, 12),
++		.caps = MTK_SCPD_DOMAIN_SUPPLY,
++	},
++	[MT6877_POWER_DOMAIN_MFG1] = {
++		.name = "mfg1",
++		.sta_mask = BIT(1),
++		.ctl_offs = 0x0e84,
++		.pwr_sta_offs = 0x0ef8,
++		.pwr_sta2nd_offs = 0x0efc,
++		.sram_pdn_bits = GENMASK(8, 8),
++		.sram_pdn_ack_bits = GENMASK(12, 12),
++	},
++	[MT6877_POWER_DOMAIN_MFG2] = {
++		.name = "mfg2",
++		.sta_mask = BIT(2),
++		.ctl_offs = 0x0e88,
++		.pwr_sta_offs = 0x0ef8,
++		.pwr_sta2nd_offs = 0x0efc,
++		.sram_pdn_bits = GENMASK(8, 8),
++		.sram_pdn_ack_bits = GENMASK(12, 12),
++	},
++	[MT6877_POWER_DOMAIN_MFG3] = {
++		.name = "mfg3",
++		.sta_mask = BIT(3),
++		.ctl_offs = 0x0e8c,
++		.pwr_sta_offs = 0x0ef8,
++		.pwr_sta2nd_offs = 0x0efc,
++		.sram_pdn_bits = GENMASK(8, 8),
++		.sram_pdn_ack_bits = GENMASK(12, 12),
++	},
++	[MT6877_POWER_DOMAIN_MFG4] = {
++		.name = "mfg4",
++		.sta_mask = BIT(4),
++		.ctl_offs = 0x0e90,
++		.pwr_sta_offs = 0x0ef8,
++		.pwr_sta2nd_offs = 0x0efc,
++		.sram_pdn_bits = GENMASK(8, 8),
++		.sram_pdn_ack_bits = GENMASK(12, 12),
++	},
++	[MT6877_POWER_DOMAIN_MFG5] = {
++		.name = "mfg5",
++		.sta_mask = BIT(5),
++		.ctl_offs = 0x0e94,
++		.pwr_sta_offs = 0x0ef8,
++		.pwr_sta2nd_offs = 0x0efc,
++		.sram_pdn_bits = GENMASK(8, 8),
++		.sram_pdn_ack_bits = GENMASK(12, 12),
++	},
++};
++
++static const struct scpsys_soc_data mt6877_scpsys_data = {
++	.domains_data = scpsys_domain_data_mt6877,
++	.num_domains = ARRAY_SIZE(scpsys_domain_data_mt6877),
++};
++
++#endif /* __SOC_MEDIATEK_MT6877_PM_DOMAINS_H */

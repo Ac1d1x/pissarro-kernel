@@ -1,0 +1,397 @@
+Subject: [PATCH] mfd/regulator/soc: add MT6877 PMIC support
+
+Port the MT6359/MT6360 PMIC pieces needed to power the display and the
+touch controller on pissarro, including the PMIC wrapper access path.
+Mostly vendor-derived; needs review against the mainline PMIC bindings.
+
+diff --git a/include/linux/soc/mediatek/pmic_wrap.h b/include/linux/soc/mediatek/pmic_wrap.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/soc/mediatek/pmic_wrap.h
+@@ -0,0 +1,20 @@
++/*
++ * Copyright (C) 2015 MediaTek Inc.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ */
++
++#ifndef __SOC_MEDIATEK_PMIC_WRAP_H
++#define __SOC_MEDIATEK_PMIC_WRAP_H
++
++extern struct regmap *pwrap_node_to_regmap(struct device_node *np);
++extern void pwrap_disable(void);
++
++#endif /* __SOC_MEDIATEK_PMIC_WRAP_H */
+diff --git a/drivers/soc/mediatek/mtk-pmic-wrap.c b/drivers/soc/mediatek/mtk-pmic-wrap.c
+--- a/drivers/soc/mediatek/mtk-pmic-wrap.c
++++ b/drivers/soc/mediatek/mtk-pmic-wrap.c
+@@ -4,6 +4,7 @@
+  * Author: Flora Fu, MediaTek
+  */
+ #include <linux/clk.h>
++#include <linux/debugfs.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/kernel.h>
+@@ -13,6 +14,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
++#include <linux/uaccess.h>
+ 
+ #define PWRAP_POLL_DELAY_US	10
+ #define PWRAP_POLL_TIMEOUT_US	10000
+@@ -2254,6 +2256,7 @@
+ 	{ .compatible = "mediatek,mt6357", .data = &pmic_mt6357 },
+ 	{ .compatible = "mediatek,mt6358", .data = &pmic_mt6358 },
+ 	{ .compatible = "mediatek,mt6359", .data = &pmic_mt6359 },
++	{ .compatible = "mediatek,mt6359-pmic", .data = &pmic_mt6359 },
+ 
+ 	/* The MT6380 PMIC only implements a regulator, so we bind it
+ 	 * directly instead of using a MFD.
+@@ -2451,6 +2454,7 @@
+ 	{ .compatible = "mediatek,mt6795-pwrap", .data = &pwrap_mt6795 },
+ 	{ .compatible = "mediatek,mt6797-pwrap", .data = &pwrap_mt6797 },
+ 	{ .compatible = "mediatek,mt6873-pwrap", .data = &pwrap_mt6873 },
++	{ .compatible = "mediatek,mt6877-pwrap", .data = &pwrap_mt8186 },
+ 	{ .compatible = "mediatek,mt7622-pwrap", .data = &pwrap_mt7622 },
+ 	{ .compatible = "mediatek,mt8135-pwrap", .data = &pwrap_mt8135 },
+ 	{ .compatible = "mediatek,mt8173-pwrap", .data = &pwrap_mt8173 },
+@@ -2463,6 +2467,79 @@
+ };
+ MODULE_DEVICE_TABLE(of, of_pwrap_match_tbl);
+ 
++static bool skip_init;
++module_param(skip_init, bool, 0444);
++MODULE_PARM_DESC(skip_init,
++		 "Skip pwrap init and IRQ, rely on the bootloader pwrap state");
++
++static bool skip_irq;
++module_param(skip_irq, bool, 0444);
++MODULE_PARM_DESC(skip_irq, "Skip the pwrap error IRQ request");
++
++static bool no_children;
++module_param(no_children, bool, 0444);
++MODULE_PARM_DESC(no_children, "Do not populate the PMIC MFD children");
++
++static void pwrap_mt6877_clocks(struct device *dev)
++{
++	void __iomem *top, *infra;
++
++	top = devm_ioremap(dev, 0x10000000, 0x1000);
++	infra = devm_ioremap(dev, 0x10001000, 0x1000);
++	if (!top || !infra)
++		return;
++
++	/* Vendor __pwrap_spi_clk_set() sequence for mt6877/mt6885. */
++	writel(0x93, top + 0x98);
++	writel(0x1, top + 0x94);
++	writel(0xf, infra + 0x80);
++	writel(0x100, infra + 0xa4);
++	writel(0x1, infra + 0x140);
++	writel(0x1, infra + 0x144);
++	writel(0xf, infra + 0x84);
++	writel(0x100, infra + 0xa8);
++	dev_info(dev, "mt6877 pwrap clock gates enabled\n");
++}
++
++static ssize_t pwrap_reg_write(struct file *file, const char __user *buf,
++			       size_t len, loff_t *ppos)
++{
++	struct pmic_wrapper *wrp = file->private_data;
++	char kbuf[64];
++	unsigned int addr, val;
++	int ret;
++
++	if (len >= sizeof(kbuf))
++		return -EINVAL;
++	if (copy_from_user(kbuf, buf, len))
++		return -EFAULT;
++	kbuf[len] = '\0';
++
++	ret = sscanf(kbuf, "r %x", &addr);
++	if (ret == 1) {
++		ret = regmap_read(wrp->regmap, addr, &val);
++		dev_info(wrp->dev, "pwrap-reg: r %04x = %08x (ret %d)\n",
++			 addr, val, ret);
++		return len;
++	}
++
++	ret = sscanf(kbuf, "w %x %x", &addr, &val);
++	if (ret == 2) {
++		ret = regmap_write(wrp->regmap, addr, val);
++		dev_info(wrp->dev, "pwrap-reg: w %04x <- %08x (ret %d)\n",
++			 addr, val, ret);
++		return len;
++	}
++
++	dev_info(wrp->dev, "pwrap-reg: bad command\n");
++	return -EINVAL;
++}
++
++static const struct file_operations pwrap_reg_fops = {
++	.write = pwrap_reg_write,
++	.open = simple_open,
++};
++
+ static int pwrap_probe(struct platform_device *pdev)
+ {
+ 	int ret, irq;
+@@ -2518,79 +2595,101 @@
+ 		}
+ 	}
+ 
++	if (of_device_is_compatible(np, "mediatek,mt6877-pwrap"))
++		pwrap_mt6877_clocks(wrp->dev);
++
+ 	ret = devm_clk_bulk_get_all_enabled(wrp->dev, &clk);
+ 	if (ret < 0)
+-		return dev_err_probe(wrp->dev, ret,
+-				     "failed to get clocks\n");
+-
+-	/* Enable internal dynamic clock */
+-	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_DCM)) {
+-		pwrap_writel(wrp, 1, PWRAP_DCM_EN);
+-		pwrap_writel(wrp, 0, PWRAP_DCM_DBC_PRD);
+-	}
+-
+-	/*
+-	 * The PMIC could already be initialized by the bootloader.
+-	 * Skip initialization here in this case.
+-	 */
+-	if (!pwrap_readl(wrp, PWRAP_INIT_DONE2)) {
+-		ret = pwrap_init(wrp);
+-		if (ret) {
+-			dev_dbg(wrp->dev, "init failed with %d\n", ret);
+-			return ret;
++		dev_warn(wrp->dev,
++			 "clocks unavailable (%d), using bootloader state\n", ret);
++
++	if (!skip_init) {
++		/* Enable internal dynamic clock */
++		if (HAS_CAP(wrp->master->caps, PWRAP_CAP_DCM)) {
++			pwrap_writel(wrp, 1, PWRAP_DCM_EN);
++			pwrap_writel(wrp, 0, PWRAP_DCM_DBC_PRD);
+ 		}
+-	}
+-
+-	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB))
+-		mask_done = PWRAP_STATE_INIT_DONE1;
+-	else if (HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB_MT8186))
+-		mask_done = PWRAP_STATE_INIT_DONE0_MT8186;
+-	else
+-		mask_done = PWRAP_STATE_INIT_DONE0;
+-
+-	if (!(pwrap_readl(wrp, PWRAP_WACS2_RDATA) & mask_done)) {
+-		dev_dbg(wrp->dev, "initialization isn't finished\n");
+-		return -ENODEV;
+-	}
+-
+-	/* Initialize watchdog, may not be done by the bootloader */
+-	if (!HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB))
+-		pwrap_writel(wrp, 0xf, PWRAP_WDT_UNIT);
+-
+-	/*
+-	 * Since STAUPD was not used on mt8173 platform,
+-	 * so STAUPD of WDT_SRC which should be turned off
+-	 */
+-	pwrap_writel(wrp, wrp->master->wdt_src, PWRAP_WDT_SRC_EN);
+-	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_WDT_SRC1))
+-		pwrap_writel(wrp, wrp->master->wdt_src, PWRAP_WDT_SRC_EN_1);
+-
+-	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB))
+-		pwrap_writel(wrp, 0x3, PWRAP_TIMER_EN);
+-	else
+-		pwrap_writel(wrp, 0x1, PWRAP_TIMER_EN);
+-
+-	pwrap_writel(wrp, wrp->master->int_en_all, PWRAP_INT_EN);
+-	/*
+-	 * We add INT1 interrupt to handle starvation and request exception
+-	 * If we support it, we should enable it here.
+-	 */
+-	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_INT1_EN))
+-		pwrap_writel(wrp, wrp->master->int1_en_all, PWRAP_INT1_EN);
+-
+-	irq = platform_get_irq(pdev, 0);
+-	if (irq < 0)
+-		return irq;
+-
+-	ret = devm_request_irq(wrp->dev, irq, pwrap_interrupt,
+-			       IRQF_TRIGGER_HIGH,
+-			       "mt-pmic-pwrap", wrp);
+-	if (ret)
+-		return ret;
++
++		/*
++		 * The PMIC could already be initialized by the bootloader.
++		 * Skip initialization here in this case.
++		 */
++		if (!pwrap_readl(wrp, PWRAP_INIT_DONE2)) {
++			ret = pwrap_init(wrp);
++			if (ret) {
++				dev_dbg(wrp->dev, "init failed with %d\n", ret);
++				return ret;
++			}
++		}
++
++		if (HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB))
++			mask_done = PWRAP_STATE_INIT_DONE1;
++		else if (HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB_MT8186))
++			mask_done = PWRAP_STATE_INIT_DONE0_MT8186;
++		else
++			mask_done = PWRAP_STATE_INIT_DONE0;
++
++		if (!(pwrap_readl(wrp, PWRAP_WACS2_RDATA) & mask_done)) {
++			dev_dbg(wrp->dev, "initialization isn't finished\n");
++			return -ENODEV;
++		}
++
++		/* Initialize watchdog, may not be done by the bootloader */
++		if (!HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB))
++			pwrap_writel(wrp, 0xf, PWRAP_WDT_UNIT);
++
++		/*
++		 * Since STAUPD was not used on mt8173 platform,
++		 * so STAUPD of WDT_SRC which should be turned off
++		 */
++		pwrap_writel(wrp, wrp->master->wdt_src, PWRAP_WDT_SRC_EN);
++		if (HAS_CAP(wrp->master->caps, PWRAP_CAP_WDT_SRC1))
++			pwrap_writel(wrp, wrp->master->wdt_src, PWRAP_WDT_SRC_EN_1);
++
++		if (HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB))
++			pwrap_writel(wrp, 0x3, PWRAP_TIMER_EN);
++		else
++			pwrap_writel(wrp, 0x1, PWRAP_TIMER_EN);
++
++		pwrap_writel(wrp, wrp->master->int_en_all, PWRAP_INT_EN);
++		/*
++		 * We add INT1 interrupt to handle starvation and request exception
++		 * If we support it, we should enable it here.
++		 */
++		if (HAS_CAP(wrp->master->caps, PWRAP_CAP_INT1_EN))
++			pwrap_writel(wrp, wrp->master->int1_en_all, PWRAP_INT1_EN);
++
++		if (!skip_irq) {
++			irq = platform_get_irq(pdev, 0);
++			if (irq < 0)
++				return irq;
++
++			ret = devm_request_irq(wrp->dev, irq, pwrap_interrupt,
++					       IRQF_TRIGGER_HIGH,
++					       "mt-pmic-pwrap", wrp);
++			if (ret)
++				return ret;
++		}
++	} else {
++		dev_info(wrp->dev, "skip_init: using bootloader pwrap state\n");
++	}
+ 
+ 	wrp->regmap = devm_regmap_init(wrp->dev, NULL, wrp, wrp->slave->regops->regmap);
+ 	if (IS_ERR(wrp->regmap))
+ 		return PTR_ERR(wrp->regmap);
++
++	{
++		struct dentry *dir = debugfs_create_dir("pwrap", NULL);
++
++		if (!IS_ERR_OR_NULL(dir))
++			debugfs_create_file("reg", 0200, dir, wrp,
++					    &pwrap_reg_fops);
++	}
++
++	if (no_children) {
++		dev_info(wrp->dev, "no_children: skipping PMIC MFD population\n");
++		return 0;
++	}
+ 
+ 	ret = of_platform_populate(np, NULL, NULL, wrp->dev);
+ 	if (ret) {
+diff --git a/drivers/mfd/mt6360-core.c b/drivers/mfd/mt6360-core.c
+--- a/drivers/mfd/mt6360-core.c
++++ b/drivers/mfd/mt6360-core.c
+@@ -563,6 +563,16 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Pissarro bring-up: force LDO2 (VTP, touch 3.3V) on.  The regulator
++	 * child currently fails to register because the LDO voltage readback
++	 * is not reliable on this board, but the write path may still work.
++	 */
++	ret = regmap_write(ddata->regmap, 0x215, 0xd0);	/* 3.3V */
++	dev_info(&client->dev, "LDO2 set 3.3V ret=%d\n", ret);
++	ret = regmap_write(ddata->regmap, 0x211, 0x40);
++	dev_info(&client->dev, "LDO2 force-enable ret=%d\n", ret);
++
+ 	ret = devm_regmap_add_irq_chip(&client->dev, ddata->regmap, client->irq,
+ 				       0, 0, &mt6360_irq_chip,
+ 				       &ddata->irq_data);
+diff --git a/drivers/mfd/mt6397-core.c b/drivers/mfd/mt6397-core.c
+--- a/drivers/mfd/mt6397-core.c
++++ b/drivers/mfd/mt6397-core.c
+@@ -417,6 +417,9 @@
+ 		.compatible = "mediatek,mt6359",
+ 		.data = &mt6359_core,
+ 	}, {
++		.compatible = "mediatek,mt6359-pmic",
++		.data = &mt6359_core,
++	}, {
+ 		.compatible = "mediatek,mt6397",
+ 		.data = &mt6397_core,
+ 	}, {
+diff --git a/drivers/regulator/mt6360-regulator.c b/drivers/regulator/mt6360-regulator.c
+--- a/drivers/regulator/mt6360-regulator.c
++++ b/drivers/regulator/mt6360-regulator.c
+@@ -430,8 +430,14 @@
+ 
+ 		rdev = devm_regulator_register(&pdev->dev, &rdesc->desc, &config);
+ 		if (IS_ERR(rdev)) {
+-			dev_err(&pdev->dev, "Failed to register  %d regulator\n", i);
+-			return PTR_ERR(rdev);
++			/*
++			 * Some rails may be unpopulated or read back badly on
++			 * this board; keep the others (notably LDO2/VTP) alive.
++			 */
++			dev_warn(&pdev->dev,
++				 "Failed to register %d regulator: %ld\n",
++				 i, PTR_ERR(rdev));
++			continue;
+ 		}
+ 
+ 		ret = mt6360_regulator_irq_register(pdev, rdev, rdesc->irq_tables,
+diff --git a/drivers/regulator/mt6359-regulator.c b/drivers/regulator/mt6359-regulator.c
+--- a/drivers/regulator/mt6359-regulator.c
++++ b/drivers/regulator/mt6359-regulator.c
+@@ -1040,6 +1040,12 @@
+ 	struct mt6397_chip *mt6397 = dev_get_drvdata(pdev->dev.parent);
+ 	struct regulator_config config = {};
+ 	struct regulator_dev *rdev;
++	struct regulator_init_data vio18_init_data = {
++		.constraints = {
++			.always_on = 1,
++			.valid_ops_mask = REGULATOR_CHANGE_STATUS,
++		},
++	};
+ 	const struct mt6359_regulator_info *mt6359_info;
+ 	const char *vio18_name, *vcn33_1_name, *vcn33_2_name;
+ 	int i, hw_ver, ret;
+@@ -1108,6 +1114,13 @@
+ 			desc = _desc;
+ 		}
+ 
++		if (i == MT6359_ID_VIO18) {
++			vio18_init_data.constraints.name = desc->name;
++			config.init_data = &vio18_init_data;
++		} else {
++			config.init_data = NULL;
++		}
++
+ 		rdev = devm_regulator_register(&pdev->dev, desc, &config);
+ 		if (IS_ERR(rdev)) {
+ 			dev_err(&pdev->dev, "failed to register %s\n", mt6359_info->desc.name);

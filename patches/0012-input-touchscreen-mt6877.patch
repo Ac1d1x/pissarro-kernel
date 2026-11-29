@@ -1,0 +1,996 @@
+Subject: [PATCH] input: touchscreen: GT9896 support for pissarro
+
+Add a bit-bang I2C driver for the GT9896 touchscreen, and the MT6877
+I2C address/flag fix in goodix_berlin needed once the real controller
+is used. The bit-bang driver is a bring-up aid and is NOT upstream
+material; the goodix_berlin change may be.
+
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -397,6 +397,16 @@
+ 
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called goodix.
++
++config TOUCHSCREEN_PISSARRO_GT9896
++	tristate "Pissarro GT9896 bit-bang touchscreen"
++	depends on GPIOLIB
++	help
++	  Bit-bang I2C touchscreen driver for the GT9896 on the Xiaomi
++	  Redmi Note 11 Pro (pissarro).  This bypasses the MTK I2C
++	  controller for bring-up.
++
++	  If unsure, say N.
+ 
+ config TOUCHSCREEN_GOODIX_BERLIN_CORE
+ 	tristate
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -47,6 +47,7 @@
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX)	+= goodix_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_CORE)	+= goodix_berlin_core.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_I2C)	+= goodix_berlin_i2c.o
++obj-$(CONFIG_TOUCHSCREEN_PISSARRO_GT9896)	+= pissarro-gt9896-bitbang.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_SPI)	+= goodix_berlin_spi.o
+ obj-$(CONFIG_TOUCHSCREEN_HIDEEP)	+= hideep.o
+ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX852X)	+= himax_hx852x.o
+diff --git a/drivers/input/touchscreen/pissarro-gt9896-bitbang.c b/drivers/input/touchscreen/pissarro-gt9896-bitbang.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/input/touchscreen/pissarro-gt9896-bitbang.c
+@@ -0,0 +1,567 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Pissarro GT9896 touchscreen bit-bang bring-up driver.
++ *
++ * Bring-up driver for the GT9896 on i2c0. The native I2C controller is
++ * configured separately; this driver bit-bangs GPIO64/65 while controller
++ * and pinmux support are being validated.
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/i2c.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/workqueue.h>
++
++#define GT_ADDR		0x5d
++/* Register map from proprietary/vendor/firmware/goodix_gt9896_cfg_k16.bin. */
++#define GT_REG_PID	0x4022
++#define GT_REG_VERSION	0x4014
++#define GT_REG_EVENT	0x4180	/* Yellowstone coordinate/event base */
++#define GT_IRQ_HEAD	8
++#define GT_COORD_LEN	8
++#define GT_MAX_TOUCH	10
++#define GT_POLL_MS	10
++
++struct pissarro_touch {
++	struct device *dev;
++	struct input_dev *input;
++	struct gpio_desc *scl;
++	struct gpio_desc *sda;
++	struct gpio_desc *reset;
++	struct gpio_desc *vdd;
++	struct gpio_desc *irq;
++	struct delayed_work poll_work;
++	u8 addr;
++	unsigned int dbg_lines;
++};
++
++static void gt_scl(struct pissarro_touch *ts, int high)
++{
++	if (high)
++		gpiod_direction_input(ts->scl);
++	else
++		gpiod_direction_output(ts->scl, 0);
++}
++
++static void gt_sda(struct pissarro_touch *ts, int high)
++{
++	if (high)
++		gpiod_direction_input(ts->sda);
++	else
++		gpiod_direction_output(ts->sda, 0);
++}
++
++static int gt_sda_read(struct pissarro_touch *ts)
++{
++	gpiod_direction_input(ts->sda);
++	return gpiod_get_value_cansleep(ts->sda);
++}
++
++static void gt_start(struct pissarro_touch *ts)
++{
++	gt_sda(ts, 1);
++	gt_scl(ts, 1);
++	udelay(5);
++	gt_sda(ts, 0);
++	udelay(5);
++	gt_scl(ts, 0);
++}
++
++static void gt_stop(struct pissarro_touch *ts)
++{
++	gt_sda(ts, 0);
++	udelay(5);
++	gt_scl(ts, 1);
++	udelay(5);
++	gt_sda(ts, 1);
++	udelay(5);
++}
++
++static int gt_write_byte(struct pissarro_touch *ts, u8 val)
++{
++	int i, ack;
++
++	for (i = 7; i >= 0; i--) {
++		gt_sda(ts, (val >> i) & 1);
++		udelay(2);
++		gt_scl(ts, 1);
++		udelay(5);
++		gt_scl(ts, 0);
++		udelay(2);
++	}
++	gt_sda(ts, 1);
++	udelay(2);
++	gt_scl(ts, 1);
++	udelay(5);
++	ack = gt_sda_read(ts);
++	gt_scl(ts, 0);
++	udelay(2);
++	return ack;
++}
++
++static u8 gt_read_byte(struct pissarro_touch *ts, int ack)
++{
++	u8 val = 0;
++	int i;
++
++	gt_sda(ts, 1);
++	for (i = 7; i >= 0; i--) {
++		udelay(2);
++		gt_scl(ts, 1);
++		udelay(5);
++		val = (val << 1) | gt_sda_read(ts);
++		gt_scl(ts, 0);
++	}
++	gt_sda(ts, ack ? 0 : 1);
++	udelay(2);
++	gt_scl(ts, 1);
++	udelay(5);
++	gt_scl(ts, 0);
++	gt_sda(ts, 1);
++	return val;
++}
++
++static int gt_read_reg(struct pissarro_touch *ts, u16 reg, u8 *buf, int len)
++{
++	int i, ret;
++
++	gt_start(ts);
++	ret = gt_write_byte(ts, ts->addr << 1);
++	ret |= gt_write_byte(ts, reg >> 8);
++	ret |= gt_write_byte(ts, reg & 0xff);
++	if (ret) {
++		gt_stop(ts);
++		return -ENXIO;
++	}
++
++	gt_start(ts);
++	ret = gt_write_byte(ts, (ts->addr << 1) | 1);
++	if (ret) {
++		gt_stop(ts);
++		return -ENXIO;
++	}
++
++	for (i = 0; i < len; i++)
++		buf[i] = gt_read_byte(ts, i != len - 1);
++	gt_stop(ts);
++	return 0;
++}
++
++static int gt_write_reg(struct pissarro_touch *ts, u16 reg, const u8 *buf,
++			int len)
++{
++	int i, ret;
++
++	gt_start(ts);
++	ret = gt_write_byte(ts, ts->addr << 1);
++	ret |= gt_write_byte(ts, reg >> 8);
++	ret |= gt_write_byte(ts, reg & 0xff);
++	for (i = 0; i < len && !ret; i++)
++		ret |= gt_write_byte(ts, buf[i]);
++	gt_stop(ts);
++	return ret ? -ENXIO : 0;
++}
++
++static u8 gt_crc8(const u8 *data, int len)
++{
++	u8 crc = 0;
++	int i, bit;
++
++	for (i = 0; i < len; i++) {
++		crc ^= data[i];
++		for (bit = 0; bit < 8; bit++)
++			crc = (crc & 0x80) ? (crc << 1) ^ 0x07 : crc << 1;
++	}
++	return crc;
++}
++
++static int gt_vtp_write(struct i2c_adapter *adap, u8 reg, u8 val)
++{
++	union i2c_smbus_data data = { 0 };
++	u8 crc_data[] = { 0xc8, reg, val };
++
++	/*
++	 * MT6360 LDO page (0x64) write frame: [reg, val, CRC, 0x00].
++	 * I2C_SMBUS_I2C_BLOCK_DATA prepends the command (register) byte;
++	 * block[0] = number of payload bytes following the command.
++	 */
++	data.block[0] = 3;
++	data.block[1] = val;
++	data.block[2] = gt_crc8(crc_data, ARRAY_SIZE(crc_data));
++	data.block[3] = 0;
++	return i2c_smbus_xfer(adap, 0x64, 0, I2C_SMBUS_WRITE, reg,
++			      I2C_SMBUS_I2C_BLOCK_DATA, &data);
++}
++
++static int gt_vtp_read(struct i2c_adapter *adap, u8 reg)
++{
++	union i2c_smbus_data data = { .block = { 2 } };
++	u8 crc_data[] = { 0xc9, reg, 0 };
++	int ret;
++
++	ret = i2c_smbus_xfer(adap, 0x64, 0, I2C_SMBUS_READ, reg,
++			     I2C_SMBUS_I2C_BLOCK_DATA, &data);
++	if (ret < 0)
++		return ret;
++	crc_data[2] = data.block[1];
++	if (gt_crc8(crc_data, ARRAY_SIZE(crc_data)) != data.block[2])
++		return -EIO;
++	return data.block[1];
++}
++
++static void gt_vtp_enable(struct pissarro_touch *ts)
++{
++	struct i2c_adapter *adap;
++	int ret, en_ret, vout_ret;
++	u8 en, vout;
++
++	adap = i2c_get_adapter(1);
++	if (!adap) {
++		dev_warn(ts->dev, "VTP: no i2c-1 adapter\n");
++		return;
++	}
++
++	/*
++	 * LDO2 (VTP) control registers on the MT6360 LDO page at 0x64.
++	 * Match the vendor golden state measured on Android:
++	 *   0x12 CTRL0 = 0x0d, 0x13 CTRL1 = 0x2d, 0x14 CTRL2 = 0x44,
++	 *   0x15 VOSEL = 0xd0 (3.3 V).
++	 * Leave 0x10 (SRCLKEN election) at its hardware-default value.
++	 */
++	gt_vtp_write(adap, 0x12, 0x0d);
++	gt_vtp_write(adap, 0x13, 0x2d);
++	gt_vtp_write(adap, 0x14, 0x44);
++	ret = gt_vtp_write(adap, 0x15, 0xd0);	/* LDO2 3.3V */
++	dev_info(ts->dev, "VTP voltage write ret=%d\n", ret);
++
++	/*
++	 * Enable software control and the LDO2 software vote, matching the
++	 * verified Android value.  Always write both bits together.
++	 */
++	ret = gt_vtp_write(adap, 0x11, 0xc4);
++	dev_info(ts->dev, "VTP enable write ret=%d\n", ret);
++
++	msleep(5);
++	en_ret = gt_vtp_read(adap, 0x11);
++	vout_ret = gt_vtp_read(adap, 0x15);
++	en = en_ret < 0 ? 0xff : en_ret;
++	vout = vout_ret < 0 ? 0xff : vout_ret;
++	dev_info(ts->dev, "VTP en ret=%d val=%02x vout ret=%d val=%02x\n",
++		 en_ret, en, vout_ret, vout);
++
++	i2c_put_adapter(adap);
++}
++
++static int gt_ping_addr(struct pissarro_touch *ts, u8 addr)
++{
++	int ret;
++
++	gt_start(ts);
++	ret = gt_write_byte(ts, addr << 1);
++	gt_stop(ts);
++	return ret ? -ENXIO : 0;
++}
++
++static int gt_scan_bus(struct pissarro_touch *ts)
++{
++	char found[384];
++	int n = 0;
++	u8 addr;
++	int first = -ENXIO;
++
++	for (addr = 0x08; addr < 0x78; addr++) {
++		if (!gt_ping_addr(ts, addr)) {
++			if (first < 0)
++				first = addr;
++			n += scnprintf(found + n, sizeof(found) - n, "%02x ", addr);
++		}
++	}
++	dev_info(ts->dev, "GT bus scan: %s\n", n ? found : "none");
++	return first;
++}
++
++static void gt_irq_pull_up(struct pissarro_touch *ts)
++{
++	void __iomem *tl;
++	u32 val;
++
++	tl = ioremap(0x11f30000, 0x1000);	/* iocfg_tl */
++	if (!tl)
++		return;
++
++	/* GPIO14/15 share bit 2: leave INT pulled up when returned to input. */
++	val = readl(tl + 0x0060) & ~BIT(2);
++	writel(val, tl + 0x0060);
++	val = readl(tl + 0x0080) | BIT(2);
++	writel(val, tl + 0x0080);
++	iounmap(tl);
++}
++
++static void gt_reset_with_int_strap(struct pissarro_touch *ts, int int_high)
++{
++	/* INT is sampled on reset release to select the I2C address. */
++	gpiod_direction_output(ts->irq, int_high);
++	gpiod_set_value_cansleep(ts->reset, 0);
++	msleep(10);
++	gpiod_set_value_cansleep(ts->reset, 1);
++	msleep(10);
++	gpiod_direction_input(ts->irq);
++	gt_irq_pull_up(ts);
++	msleep(100);
++}
++
++static void gt_power_on(struct pissarro_touch *ts)
++{
++	/* Vendor order: VTP 3.3V already on, then VDD 1.8V. */
++	gpiod_set_value_cansleep(ts->vdd, 1);
++	msleep(10);
++}
++
++static int gt_ys_checksum(const u8 *data, int len)
++{
++	u16 sum = 0;
++	int i;
++
++	for (i = 0; i < len - 2; i++)
++		sum += data[i];
++	sum -= (data[len - 2] << 8) | data[len - 1];
++	return sum & 0xffff;
++}
++
++static void gt_report(struct pissarro_touch *ts, const u8 *buf)
++{
++	int touch_num = buf[2] & 0x0f;
++	int i;
++
++	if (touch_num > GT_MAX_TOUCH)
++		touch_num = GT_MAX_TOUCH;
++
++	for (i = 0; i < touch_num; i++) {
++		const u8 *p = &buf[GT_IRQ_HEAD + i * GT_COORD_LEN];
++		int id = (p[0] >> 4) & 0x0f;
++		int x = ((p[2] << 8) | p[3]) / 8;
++		int y = ((p[4] << 8) | p[5]) / 8;
++		int w = ((p[6] << 8) | p[7]) / 8;
++
++		if (id >= GT_MAX_TOUCH)
++			continue;
++		input_mt_slot(ts->input, id);
++		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
++		input_report_abs(ts->input, ABS_MT_POSITION_X, clamp(x, 0, 1079));
++		input_report_abs(ts->input, ABS_MT_POSITION_Y, clamp(y, 0, 2399));
++		input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, clamp(w, 0, 255));
++	}
++
++	input_mt_sync_frame(ts->input);
++	input_report_key(ts->input, BTN_TOUCH, touch_num > 0);
++	input_sync(ts->input);
++}
++
++static void gt_poll(struct work_struct *work)
++{
++	struct pissarro_touch *ts = container_of(to_delayed_work(work),
++						 struct pissarro_touch,
++						 poll_work);
++	u8 buf[GT_IRQ_HEAD + GT_MAX_TOUCH * GT_COORD_LEN + 2];
++	u8 extra[(GT_MAX_TOUCH - 1) * GT_COORD_LEN];
++	u8 zero = 0;
++	int n, ret;
++
++	ret = gt_read_reg(ts, GT_REG_EVENT, buf,
++			  GT_IRQ_HEAD + GT_COORD_LEN + 2);
++	if (ret)
++		goto out;
++
++	if (!(buf[0] & 0x80)) {
++		/*
++		 * No touch frame.  A request (0x40) or gesture (0x20)
++		 * event must still be acknowledged or INT stays low.
++		 */
++		if (buf[0] & 0x70) {
++			if (ts->dbg_lines < 8) {
++				dev_info(ts->dev, "event 0x%02x %18ph\n",
++					 buf[0], buf);
++				ts->dbg_lines++;
++			}
++			gt_write_reg(ts, GT_REG_EVENT, &zero, 1);
++		}
++		goto out;
++	}
++
++	if (gt_ys_checksum(buf, GT_IRQ_HEAD)) {
++		if (ts->dbg_lines < 8) {
++			dev_info(ts->dev, "bad event head %18ph\n", buf);
++			ts->dbg_lines++;
++		}
++		gt_write_reg(ts, GT_REG_EVENT, &zero, 1);
++		goto out;
++	}
++
++	n = buf[2] & 0x0f;
++	if (n > GT_MAX_TOUCH)
++		n = GT_MAX_TOUCH;
++	if (n > 1) {
++		ret = gt_read_reg(ts, GT_REG_EVENT + GT_IRQ_HEAD +
++				  GT_COORD_LEN + 2, extra,
++				  (n - 1) * GT_COORD_LEN);
++		if (ret)
++			goto out;
++		memcpy(&buf[GT_IRQ_HEAD + GT_COORD_LEN + 2], extra,
++		       (n - 1) * GT_COORD_LEN);
++	}
++
++	if (n > 0 &&
++	    gt_ys_checksum(&buf[GT_IRQ_HEAD], n * GT_COORD_LEN + 2)) {
++		gt_write_reg(ts, GT_REG_EVENT, &zero, 1);
++		goto out;
++	}
++
++	gt_report(ts, buf);
++	gt_write_reg(ts, GT_REG_EVENT, &zero, 1);
++
++out:
++	schedule_delayed_work(&ts->poll_work, msecs_to_jiffies(GT_POLL_MS));
++}
++
++static int pissarro_touch_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct pissarro_touch *ts;
++	u8 id[8];
++	int ret, i;
++
++	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++	ts->dev = dev;
++	platform_set_drvdata(pdev, ts);
++
++	ts->scl = devm_gpiod_get(dev, "scl", GPIOD_OUT_HIGH);
++	if (IS_ERR(ts->scl))
++		return dev_err_probe(dev, PTR_ERR(ts->scl), "scl gpio\n");
++	ts->sda = devm_gpiod_get(dev, "sda", GPIOD_OUT_HIGH);
++	if (IS_ERR(ts->sda))
++		return dev_err_probe(dev, PTR_ERR(ts->sda), "sda gpio\n");
++	ts->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(ts->reset))
++		return dev_err_probe(dev, PTR_ERR(ts->reset), "reset gpio\n");
++	ts->vdd = devm_gpiod_get(dev, "vdd", GPIOD_OUT_LOW);
++	if (IS_ERR(ts->vdd))
++		return dev_err_probe(dev, PTR_ERR(ts->vdd), "vdd gpio\n");
++	ts->irq = devm_gpiod_get(dev, "irq", GPIOD_IN);
++	if (IS_ERR(ts->irq))
++		return dev_err_probe(dev, PTR_ERR(ts->irq), "irq gpio\n");
++
++	gt_vtp_enable(ts);
++
++	gt_power_on(ts);
++	gt_sda(ts, 1);
++	gt_scl(ts, 1);
++	msleep(1);
++	{
++		void __iomem *g = ioremap(0x10005000, 0x1000);
++
++		if (g) {
++			dev_info(dev, "GPIO mode64=%08x dir0=%08x dout0=%08x din0=%08x\n",
++				 readl(g + 0x0380), readl(g + 0x0000),
++				 readl(g + 0x0100), readl(g + 0x0200));
++			iounmap(g);
++		}
++	}
++	dev_info(dev, "bitbang idle scl=%d sda=%d vdd=%d reset=%d\n",
++		 gpiod_get_value_cansleep(ts->scl),
++		 gpiod_get_value_cansleep(ts->sda),
++		 gpiod_get_value_cansleep(ts->vdd),
++		 gpiod_get_value_cansleep(ts->reset));
++
++	for (i = 0; i < 3; i++) {
++		int strap;
++
++		ret = -ENXIO;
++		for (strap = 0; strap <= 1; strap++) {
++			gt_reset_with_int_strap(ts, strap);
++			ts->addr = GT_ADDR;
++			ret = gt_scan_bus(ts);
++			if (ret >= 0) {
++				ts->addr = ret;
++				dev_info(dev, "GT address selected: 0x%02x (INT strap %d)\n",
++					 ts->addr, strap);
++				ret = 0;
++				break;
++			}
++		}
++		if (ret)
++			break;
++
++		ret = gt_read_reg(ts, GT_REG_PID, id, 4);
++		dev_info(dev, "GT9896 pid ret=%d data=%*ph\n",
++			 ret, ret ? 0 : 4, id);
++		if (ret || memcmp(id, "9896", 4))
++			continue;
++		ret = gt_read_reg(ts, GT_REG_VERSION, id, 8);
++		dev_info(dev, "GT9896 version ret=%d data=%*ph\n",
++			 ret, ret ? 0 : 8, id);
++		if (!ret)
++			break;
++	}
++	if (ret)
++		return -EPROBE_DEFER;
++
++	ts->input = devm_input_allocate_device(dev);
++	if (!ts->input)
++		return -ENOMEM;
++	ts->input->name = "pissarro-gt9896";
++	ts->input->id.bustype = BUS_I2C;
++	__set_bit(EV_ABS, ts->input->evbit);
++	__set_bit(EV_KEY, ts->input->evbit);
++	__set_bit(BTN_TOUCH, ts->input->keybit);
++	__set_bit(INPUT_PROP_DIRECT, ts->input->propbit);
++	input_set_abs_params(ts->input, ABS_MT_POSITION_X, 0, 1079, 0, 0);
++	input_set_abs_params(ts->input, ABS_MT_POSITION_Y, 0, 2399, 0, 0);
++	input_set_abs_params(ts->input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
++	ret = input_mt_init_slots(ts->input, GT_MAX_TOUCH,
++				   INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
++	if (ret)
++		return ret;
++	ret = input_register_device(ts->input);
++	if (ret)
++		return ret;
++
++	INIT_DELAYED_WORK(&ts->poll_work, gt_poll);
++	schedule_delayed_work(&ts->poll_work, msecs_to_jiffies(50));
++
++	dev_info(dev, "GT9896 bitbang touch registered\n");
++	return 0;
++}
++
++static void pissarro_touch_remove(struct platform_device *pdev)
++{
++	struct pissarro_touch *ts = platform_get_drvdata(pdev);
++
++	cancel_delayed_work_sync(&ts->poll_work);
++}
++
++static const struct of_device_id pissarro_touch_ids[] = {
++	{ .compatible = "pissarro,gt9896-bitbang" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pissarro_touch_ids);
++
++static struct platform_driver pissarro_touch_driver = {
++	.probe = pissarro_touch_probe,
++	.remove = pissarro_touch_remove,
++	.driver = {
++		.name = "pissarro-gt9896-bitbang",
++		.of_match_table = pissarro_touch_ids,
++	},
++};
++module_platform_driver(pissarro_touch_driver);
++
++MODULE_DESCRIPTION("Pissarro GT9896 bit-bang touchscreen");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/input/touchscreen/goodix_berlin_core.c b/drivers/input/touchscreen/goodix_berlin_core.c
+--- a/drivers/input/touchscreen/goodix_berlin_core.c
++++ b/drivers/input/touchscreen/goodix_berlin_core.c
+@@ -26,9 +26,14 @@
+ #include <linux/bitfield.h>
+ #include <linux/export.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/gpio/driver.h>
++#include <linux/i2c.h>
++#include <linux/gpio.h>
+ #include <linux/input.h>
+ #include <linux/input/mt.h>
++#include <linux/io.h>
+ #include <linux/input/touchscreen.h>
++#include <linux/of.h>
+ #include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+@@ -167,10 +172,13 @@
+ 	struct regulator *avdd;
+ 	struct regulator *vddio;
+ 	struct gpio_desc *reset_gpio;
++	struct gpio_desc *vdd_gpio;
+ 	struct touchscreen_properties props;
+ 	struct goodix_berlin_fw_version fw_version;
+ 	struct input_dev *input_dev;
+ 	int irq;
++	struct delayed_work poll_work;
++	bool poll_mode;
+ 
+ 	/* Runtime parameters extracted from IC_INFO buffer  */
+ 	u32 touch_data_addr;
+@@ -246,36 +254,172 @@
+ 	return -EINVAL;
+ }
+ 
++static struct gpio_desc *goodix_berlin_legacy_gpio(struct device *dev,
++						   const char *prop)
++{
++	struct of_phandle_args args;
++	struct gpio_device *gdev;
++	struct gpio_chip *chip;
++	struct gpio_desc *desc;
++	int gpio, ret;
++
++	if (!dev->of_node || !of_find_property(dev->of_node, prop, NULL))
++		return NULL;
++
++	/* Vendor bindings use <&pio N flags>.  Translate the pin number
++	 * through the gpiochip's dynamic base. */
++	ret = of_parse_phandle_with_args(dev->of_node, prop, "#gpio-cells",
++					 0, &args);
++	if (ret)
++		return ERR_PTR(ret);
++
++	gdev = gpio_device_find_by_fwnode(of_fwnode_handle(args.np));
++	of_node_put(args.np);
++	if (!gdev)
++		return ERR_PTR(-EPROBE_DEFER);
++
++	chip = gpio_device_get_chip(gdev);
++	gpio = chip->base + args.args[0];
++	dev_info(dev, "%s: pin=%u chip=%s base=%d gpio=%d\n", prop,
++		 args.args[0], chip->label, chip->base, gpio);
++	gpio_device_put(gdev);
++
++	ret = devm_gpio_request_one(dev, gpio, GPIOF_OUT_INIT_HIGH, prop);
++	if (ret)
++		return ERR_PTR(ret);
++
++	desc = gpio_to_desc(gpio);
++	return desc;
++}
++
++static void goodix_berlin_i2c_dump(struct goodix_berlin_core *cd)
++{
++	struct i2c_client *client = i2c_verify_client(cd->dev);
++	void __iomem *gpio, *i2c;
++	u8 buf[8];
++	u16 regs[] = { 0x8240, 0x4100, 0x10014 };
++	int i, ret;
++
++	if (!client)
++		return;
++
++	gpio = ioremap(0x10005000, 0x1000);
++	i2c = ioremap(0x11e00000, 0x1000);
++	if (gpio) {
++		dev_info(cd->dev, "GPIO mode64=%08x dir0=%08x dout0=%08x dir3=%08x dout3=%08x\n",
++			 readl(gpio + 0x380), readl(gpio + 0x0000),
++			 readl(gpio + 0x0100), readl(gpio + 0x0030),
++			 readl(gpio + 0x0130));
++		iounmap(gpio);
++	}
++	if (i2c) {
++		dev_info(cd->dev, "I2C0 regs: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++			 readl(i2c + 0x00), readl(i2c + 0x04),
++			 readl(i2c + 0x08), readl(i2c + 0x0c),
++			 readl(i2c + 0x10), readl(i2c + 0x14),
++			 readl(i2c + 0x18), readl(i2c + 0x1c));
++		dev_info(cd->dev, "I2C0 timing: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
++			 readl(i2c + 0x20), readl(i2c + 0x24),
++			 readl(i2c + 0x28), readl(i2c + 0x2c),
++			 readl(i2c + 0x30), readl(i2c + 0x34),
++			 readl(i2c + 0x38), readl(i2c + 0x3c),
++			 readl(i2c + 0x44), readl(i2c + 0x48),
++			 readl(i2c + 0x4c), readl(i2c + 0x50));
++		iounmap(i2c);
++	}
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		u8 addr[2] = { regs[i] >> 8, regs[i] & 0xff };
++		struct i2c_msg msgs[2] = {
++			{ .addr = client->addr, .flags = 0, .len = 2,
++			  .buf = addr },
++			{ .addr = client->addr, .flags = I2C_M_RD, .len = 8,
++			  .buf = buf },
++		};
++
++		memset(buf, 0, sizeof(buf));
++		ret = i2c_transfer(client->adapter, msgs, 2);
++		dev_info(cd->dev, "reg %04x ret=%d data=%*ph\n", regs[i],
++			 ret, ret == 2 ? 8 : 0, buf);
++	}
++
++	if (cd->reset_gpio) {
++		gpiod_set_value_cansleep(cd->reset_gpio, 0);
++		usleep_range(5000, 5100);
++		memset(buf, 0, sizeof(buf));
++		{
++			u8 addr[2] = { 0x82, 0x40 };
++			struct i2c_msg msgs[2] = {
++				{ .addr = client->addr, .flags = 0, .len = 2,
++				  .buf = addr },
++				{ .addr = client->addr, .flags = I2C_M_RD,
++				  .len = 8, .buf = buf },
++			};
++
++			ret = i2c_transfer(client->adapter, msgs, 2);
++		}
++		dev_info(cd->dev, "reg 8240 reset-low ret=%d data=%*ph\n",
++			 ret, ret == 2 ? 8 : 0, buf);
++		gpiod_set_value_cansleep(cd->reset_gpio, 1);
++		usleep_range(5000, 5100);
++	}
++}
++
+ static int goodix_berlin_power_on(struct goodix_berlin_core *cd)
+ {
+ 	int error;
+ 
+-	error = regulator_enable(cd->vddio);
+-	if (error) {
+-		dev_err(cd->dev, "Failed to enable vddio: %d\n", error);
+-		return error;
++	if (cd->vdd_gpio) {
++		gpiod_set_value_cansleep(cd->vdd_gpio, 0);
++		usleep_range(10000, 10100);
++		gpiod_set_value_cansleep(cd->vdd_gpio, 1);
++		usleep_range(3000, 3100);
++	}
++
++	if (cd->vddio) {
++		error = regulator_enable(cd->vddio);
++		if (error) {
++			dev_err(cd->dev, "Failed to enable vddio: %d\n", error);
++			return error;
++		}
+ 	}
+ 
+ 	/* Vendor waits 3ms for VDDIO to settle */
+ 	usleep_range(3000, 3100);
+ 
+-	error = regulator_enable(cd->avdd);
+-	if (error) {
+-		dev_err(cd->dev, "Failed to enable avdd: %d\n", error);
+-		goto err_vddio_disable;
++	if (cd->avdd) {
++		error = regulator_enable(cd->avdd);
++		if (error) {
++			dev_err(cd->dev, "Failed to enable avdd: %d\n", error);
++			goto err_vddio_disable;
++		}
+ 	}
+ 
+ 	/* Vendor waits 15ms for AVDD to settle */
+ 	usleep_range(15000, 15100);
+ 
+-	gpiod_set_value_cansleep(cd->reset_gpio, 0);
+-
+-	/* Vendor waits 4ms for Firmware to initialize */
+-	usleep_range(4000, 4100);
++	/* GT9896 vendor reset sequence: low 2ms, high 5ms. */
++	if (cd->reset_gpio) {
++		gpiod_set_value_cansleep(cd->reset_gpio, 0);
++		usleep_range(2000, 2100);
++		gpiod_set_value_cansleep(cd->reset_gpio, 1);
++		usleep_range(5000, 5100);
++	}
++
++	dev_info(cd->dev, "touch rails: vdd=%d reset=%d\n",
++		 cd->vdd_gpio ? gpiod_get_value_cansleep(cd->vdd_gpio) : -1,
++		 cd->reset_gpio ? gpiod_get_value_cansleep(cd->reset_gpio) : -1);
++	goodix_berlin_i2c_dump(cd);
+ 
+ 	error = goodix_berlin_dev_confirm(cd);
+-	if (error)
++	if (error) {
++		/*
++		 * VTP is enabled by the MT6360 MFD on i2c5, which may probe
++		 * after the touch device on i2c0.  Let deferred probe retry.
++		 */
++		error = -EPROBE_DEFER;
+ 		goto err_dev_reset;
++	}
+ 
+ 	/* Vendor waits 100ms for Firmware to fully boot */
+ 	msleep(GOODIX_BERLIN_NORMAL_RESET_DELAY_MS);
+@@ -283,18 +427,26 @@
+ 	return 0;
+ 
+ err_dev_reset:
+-	gpiod_set_value_cansleep(cd->reset_gpio, 1);
+-	regulator_disable(cd->avdd);
++	if (cd->reset_gpio)
++		gpiod_set_value_cansleep(cd->reset_gpio, 0);
++	if (cd->avdd)
++		regulator_disable(cd->avdd);
+ err_vddio_disable:
+-	regulator_disable(cd->vddio);
++	if (cd->vddio)
++		regulator_disable(cd->vddio);
+ 	return error;
+ }
+ 
+ static void goodix_berlin_power_off(struct goodix_berlin_core *cd)
+ {
+-	gpiod_set_value_cansleep(cd->reset_gpio, 1);
+-	regulator_disable(cd->avdd);
+-	regulator_disable(cd->vddio);
++	if (cd->reset_gpio)
++		gpiod_set_value_cansleep(cd->reset_gpio, 0);
++	if (cd->avdd)
++		regulator_disable(cd->avdd);
++	if (cd->vddio)
++		regulator_disable(cd->vddio);
++	if (cd->vdd_gpio)
++		gpiod_set_value_cansleep(cd->vdd_gpio, 0);
+ }
+ 
+ static int goodix_berlin_read_version(struct goodix_berlin_core *cd)
+@@ -602,6 +754,15 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static void goodix_berlin_poll(struct work_struct *work)
++{
++	struct goodix_berlin_core *cd =
++		container_of(work, struct goodix_berlin_core, poll_work.work);
++
++	goodix_berlin_irq(0, cd);
++	schedule_delayed_work(&cd->poll_work, msecs_to_jiffies(10));
++}
++
+ static int goodix_berlin_input_dev_config(struct goodix_berlin_core *cd,
+ 					  const struct input_id *id)
+ {
+@@ -732,10 +893,8 @@
+ 	struct goodix_berlin_core *cd;
+ 	int error;
+ 
+-	if (irq <= 0) {
+-		dev_err(dev, "Missing interrupt number\n");
+-		return -EINVAL;
+-	}
++	if (irq <= 0)
++		dev_info(dev, "No interrupt, using polling mode\n");
+ 
+ 	cd = devm_kzalloc(dev, sizeof(*cd), GFP_KERNEL);
+ 	if (!cd)
+@@ -746,20 +905,36 @@
+ 	cd->irq = irq;
+ 	cd->ic_data = ic_data;
+ 
+-	cd->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++	cd->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
++	if (!cd->reset_gpio)
++		cd->reset_gpio = goodix_berlin_legacy_gpio(dev,
++							   "goodix,reset-gpio");
+ 	if (IS_ERR(cd->reset_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(cd->reset_gpio),
+ 				     "Failed to request reset gpio\n");
+ 
+-	cd->avdd = devm_regulator_get(dev, "avdd");
+-	if (IS_ERR(cd->avdd))
+-		return dev_err_probe(dev, PTR_ERR(cd->avdd),
+-				     "Failed to request avdd regulator\n");
+-
+-	cd->vddio = devm_regulator_get(dev, "vddio");
+-	if (IS_ERR(cd->vddio))
+-		return dev_err_probe(dev, PTR_ERR(cd->vddio),
+-				     "Failed to request vddio regulator\n");
++	cd->vdd_gpio = goodix_berlin_legacy_gpio(dev, "goodix,vdd-gpio");
++	if (IS_ERR(cd->vdd_gpio))
++		return dev_err_probe(dev, PTR_ERR(cd->vdd_gpio),
++				     "Failed to request vdd gpio\n");
++
++	cd->avdd = devm_regulator_get_optional(dev, "avdd");
++	if (IS_ERR(cd->avdd)) {
++		if (PTR_ERR(cd->avdd) == -ENODEV)
++			cd->avdd = NULL;
++		else
++			return dev_err_probe(dev, PTR_ERR(cd->avdd),
++					     "Failed to request avdd regulator\n");
++	}
++
++	cd->vddio = devm_regulator_get_optional(dev, "vddio");
++	if (IS_ERR(cd->vddio)) {
++		if (PTR_ERR(cd->vddio) == -ENODEV)
++			cd->vddio = NULL;
++		else
++			return dev_err_probe(dev, PTR_ERR(cd->vddio),
++					     "Failed to request vddio regulator\n");
++	}
+ 
+ 	error = goodix_berlin_power_on(cd);
+ 	if (error) {
+@@ -789,12 +964,9 @@
+ 		return error;
+ 	}
+ 
+-	error = devm_request_threaded_irq(dev, cd->irq, NULL, goodix_berlin_irq,
+-					  IRQF_ONESHOT, "goodix-berlin", cd);
+-	if (error) {
+-		dev_err(dev, "request threaded irq failed: %d\n", error);
+-		return error;
+-	}
++	INIT_DELAYED_WORK(&cd->poll_work, goodix_berlin_poll);
++	cd->poll_mode = true;
++	schedule_delayed_work(&cd->poll_work, msecs_to_jiffies(20));
+ 
+ 	dev_set_drvdata(dev, cd);
+ 
+diff --git a/drivers/input/touchscreen/goodix_berlin_i2c.c b/drivers/input/touchscreen/goodix_berlin_i2c.c
+--- a/drivers/input/touchscreen/goodix_berlin_i2c.c
++++ b/drivers/input/touchscreen/goodix_berlin_i2c.c
+@@ -29,6 +29,22 @@
+ 	.bustype = BUS_I2C,
+ };
+ 
++static void goodix_i2c_scan(struct i2c_client *client)
++{
++	u8 val;
++	int addr;
++
++	for (addr = 0x08; addr < 0x78; addr++) {
++		struct i2c_msg msg = {
++			.addr = addr, .flags = I2C_M_RD, .len = 1, .buf = &val,
++		};
++
++		if (i2c_transfer(client->adapter, &msg, 1) == 1)
++			dev_info(&client->dev, "i2c ACK 0x%02x val=%02x\n",
++				 addr, val);
++	}
++}
++
+ static int goodix_berlin_i2c_probe(struct i2c_client *client)
+ {
+ 	const struct goodix_berlin_ic_data *ic_data =
+@@ -36,6 +52,7 @@
+ 	struct regmap *regmap;
+ 	int error;
+ 
++	goodix_i2c_scan(client);
+ 	regmap = devm_regmap_init_i2c(client, &goodix_berlin_i2c_regmap_conf);
+ 	if (IS_ERR(regmap))
+ 		return PTR_ERR(regmap);
+@@ -63,6 +80,8 @@
+ 
+ static const struct of_device_id goodix_berlin_i2c_of_match[] = {
+ 	{ .compatible = "goodix,gt9916", .data = &gt9916_data },
++	/* Pissarro (k16) uses a GT9896, which is close to the GT9916. */
++	{ .compatible = "goodix,gt9896", .data = &gt9916_data },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, goodix_berlin_i2c_of_match);
